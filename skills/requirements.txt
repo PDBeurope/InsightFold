@@ -1,0 +1,8 @@
+numpy
+requests
+matplotlib
+seaborn
+zstandard
+gemmi
+DockQ
+biopython
