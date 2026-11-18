@@ -32,7 +32,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
-import dataclasses
 import io
 import json
 import os
@@ -64,6 +63,7 @@ MIN_ALIGNED = 20
 LDDT_RADIUS = 15.0
 LDDT_THRESHOLDS = (0.5, 1.0, 2.0, 4.0)
 TIMEOUT = 120
+STREAM_LIMIT = 1 << 30   # largest FTP tar that may be read front to back
 
 STEP_FILES = {
     "fetch": "source.json",
@@ -252,9 +252,10 @@ def fetch_from_ftp(model_id: str, tar: str, kind: str, directory: Path) -> Dict[
                 found[target] = name[:-4]
         offset += 512 + ((size + 511) // 512) * 512
     method = "binary_search"
-    if set(found) != {"model.cif", "pae.json"}:
+    if set(found) != {"model.cif", "pae.json"} and total <= STREAM_LIMIT:
         # Heterodimer tars are smaller (about 0.5 GB) and not sorted by ID, so
         # the search misses. Read the tar as a stream and stop at the model.
+        # Never done for the 8 GB homodimer tars.
         found, method = _fetch_by_stream(session, url, model_id, directory), "stream"
     if set(found) != {"model.cif", "pae.json"}:
         raise FileNotFoundError(f"{model_id} not found in {url} (got {sorted(found)})")
