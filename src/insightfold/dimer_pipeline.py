@@ -433,6 +433,7 @@ def build_session(model_id: str, cif_path: Path, pae_path: Path, upto: str = "sc
         print(ciu.format_diagnostic_report(session.summary))
         print(ciu.format_interface_statistics(session.contacts, session.plddt_stats,
                                               label_x=session.short_x, label_y=session.short_y))
+        ciu.report_localisation(session)
     return session, text.getvalue()
 
 
@@ -567,6 +568,56 @@ def step_scores(model_id: str, cif: Path, pae: Path, out: Path) -> Dict[str, Any
 
 # -- step 5: diagnose --------------------------------------------------------
 
+def _localisation_payload(session) -> Dict[str, Any]:
+    """Section 7.5 as flat JSON: which residues drive pDockQ2, and what ipSAE reads."""
+    loc = session.localisation
+    labels = {session.chain_x: session.short_x, session.chain_y: session.short_y}
+
+    def segment(seg) -> Dict[str, Any]:
+        return {"chain": seg.chain, "residues": seg.residue_range, "first": seg.first, "last": seg.last,
+                "n_residues": seg.n_residues, "n_contact_pairs": seg.n_contact_pairs,
+                "mean_plddt": _r(seg.mean_plddt, 2), "min_plddt": _r(seg.min_plddt, 2),
+                "mean_contact_pae": _r(seg.mean_contact_pae, 2), "low_plddt": bool(seg.low_confidence),
+                "pdockq2_without": _r(seg.pdockq2_without),
+                "pdockq2_without_both_copies": _r(seg.pdockq2_without_both),
+                "effect": _r(seg.effect)}
+
+    def footprint(fp) -> Dict[str, Any]:
+        return {"pae_cutoff": fp.pae_cutoff, "n_cells": fp.n_cells,
+                "fraction_of_block": _r(fp.fraction_of_block),
+                "n_contact_cells": fp.n_contact_cells,
+                "fraction_at_interface": _r(fp.fraction_at_interface, 6),
+                "contact_coverage": _r(fp.contact_coverage)}
+
+    if loc.pdockq2.score >= ciu_pdockq2_cutoff():
+        reading = "pdockq2_passes"
+    elif loc.driver_explains_pdockq2:
+        reading = "one_segment"
+    elif loc.low_confidence_explains_pdockq2:
+        reading = "low_plddt_contacts_spread"
+    elif loc.n_core_pairs == 0:
+        reading = "no_confident_core"
+    else:
+        reading = "not_localised"
+    driver = loc.driver
+    return {
+        "plddt_cutoff": loc.plddt_cutoff,
+        "n_contact_pairs": loc.n_contact_pairs, "n_core_pairs": loc.n_core_pairs,
+        "n_low_plddt_pairs": loc.n_low_pairs, "fraction_low_plddt_pairs": _r(loc.fraction_low),
+        "pdockq2": _r(loc.pdockq2.score), "pdockq2_core": _r(loc.pdockq2_core.score),
+        "pdockq": _r(loc.pdockq.score), "pdockq_core": _r(loc.pdockq_core.score),
+        "reading": reading,
+        "driver": None if driver is None else {**segment(driver), "label": labels.get(driver.chain, driver.chain)},
+        "segments": [segment(seg) for seg in sorted(loc.segments, key=lambda seg: -seg.effect)],
+        "ipsae_footprint": footprint(loc.ipsae_footprint),
+        "lis_footprint": footprint(loc.lis_footprint),
+    }
+
+
+def ciu_pdockq2_cutoff() -> float:
+    return _ciu().AFDB_PDOCKQ2_MIN
+
+
 def step_diagnose(model_id: str, cif: Path, pae: Path, out: Path,
                   report: Optional[Path] = None) -> Dict[str, Any]:
     """Sections 5 and 7: bands, the AFDB joint rule, and where the scores disagree."""
@@ -585,7 +636,8 @@ def step_diagnose(model_id: str, cif: Path, pae: Path, out: Path,
                               "pdockq2_pass": bool(afdb.pdockq2_pass), "failed": list(afdb.failed)},
         bands=rows, n_green=int(summary.n_green), n_amber=int(summary.n_amber), n_red=int(summary.n_red),
         overall=summary.overall, divergences=list(summary.divergences),
-        interface=_interface_payload(session))
+        interface=_interface_payload(session),
+        localisation=_localisation_payload(session))
     if report is not None:
         report.write_text(text)
         payload["report"] = report.name
@@ -612,6 +664,8 @@ def step_views(model_id: str, cif: Path, pae: Path, out_dir: Path) -> Dict[str, 
             res_ids_x=session.chains[session.chain_x].res_ids,
             res_ids_y=session.chains[session.chain_y].res_ids),
         "threshold_margins": lambda: ciu.plot_threshold_margins(session.scores),
+        "localisation": lambda: ciu.plot_interface_localisation(
+            session.localisation, label_x=session.short_x, label_y=session.short_y),
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     written, failed = {}, {}
@@ -955,6 +1009,8 @@ RECORD_COLUMNS = [
     "n_contact_pairs", "n_interface_res_a", "n_interface_res_b", "interface_plddt_mean",
     "interface_plddt_below_70", "contact_pae_median", "pdockq2_mean_ptm", "pdockq2_x",
     "interchain_pae_fraction_below_10", "n_green", "max_abs_diff_vs_published",
+    "fraction_low_plddt_pairs", "pdockq2_core", "localisation_reading", "driver_segment",
+    "driver_effect", "driver_mean_plddt", "driver_mean_contact_pae",
     "pdb_id", "native_chains", "dockq", "dockq_class", "fnat", "irmsd", "lrmsd",
     "interface_lddt_ca", "lddt_ca", "complex_tm_score", "min_chain_tm_score",
     "min_model_coverage", "min_sequence_identity", "n_pairs_scored", "errors",
@@ -992,6 +1048,17 @@ def step_collate(directory: Path) -> Dict[str, Any]:
         record["afdb_pass"] = record["quadrant"] == "both_pass"
     if "diagnose" in ok:
         record["n_green"] = ok["diagnose"]["n_green"]
+        if record.get("quadrant") is None:
+            record["quadrant"] = ok["diagnose"]["quadrant"]
+            record["afdb_pass"] = record["quadrant"] == "both_pass"
+        loc = ok["diagnose"].get("localisation")
+        if loc:
+            record.update(fraction_low_plddt_pairs=loc["fraction_low_plddt_pairs"],
+                          pdockq2_core=loc["pdockq2_core"], localisation_reading=loc["reading"])
+            if loc["driver"]:
+                d = loc["driver"]
+                record.update(driver_segment=f"{d['chain']}:{d['residues']}", driver_effect=d["effect"],
+                              driver_mean_plddt=d["mean_plddt"], driver_mean_contact_pae=d["mean_contact_pae"])
     if "reference" in ok:
         record["pdb_id"] = ok["reference"]["pdb_id"]
     if "accuracy" in ok:

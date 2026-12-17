@@ -13,6 +13,19 @@ python scripts/dimerdx.py diagnose <dir>      # writes diagnosis.json and report
 ## Output
 `diagnosis.json`: `quadrant` (`both_pass`, `ipsae_only`, `pdockq2_only`, `both_fail`), `afdb_high_confidence`, `bands` per score, `overall`, `divergences` (one paragraph per disagreeing pair of scores), and the `interface` block. `report.txt` is the notebook's full printed walkthrough.
 
+## Which residues drive it (`localisation` block)
+`diagnosis.json` also carries `localisation`, the notebook's Section 7.5:
+- `n_core_pairs` / `n_low_plddt_pairs`: contacts with both residues at pLDDT >= 70, and the rest.
+- `pdockq2_core`: pDockQ2 on the confident core only, from the same validated function.
+- `segments`: interface stretches per chain, each with `mean_plddt`, `mean_contact_pae`, and pDockQ2 with its contacts removed (`pdockq2_without`, and `pdockq2_without_both_copies` for homodimers).
+- `driver`: the stretch whose removal raises pDockQ2 most, if by at least 0.05.
+- `reading`: `pdockq2_passes`, `one_segment` (the driver alone explains the failure), `low_plddt_contacts_spread` (the core passes, no single stretch does), `no_confident_core`, or `not_localised`.
+- `ipsae_footprint`: how many inter-chain PAE cells ipSAE reads and how few are interface contacts.
+
+Name the driver's residue range and say what it is (low pLDDT, or confident residues with high PAE against the partner). Do not say whether it belongs at the interface: the scores cannot tell.
+
+On the 23 benchmark homodimers that pass ipSAE but fail pDockQ2, every one got a reading other than `not_localised`; where a driver was named, a median of 98% of its residues are unresolved in the experimental structure, against 15% of other interface residues.
+
 ## How to read a disagreement
 Each score looks at something different, so a disagreement is information:
 

@@ -240,6 +240,19 @@ __all__ = [
     "format_afdb_verdict",
     "format_summary_table_html",
     "format_diagnostic_report",
+    # interface localisation (Section 7.5)
+    "LOCALISATION_PLDDT_CUTOFF",
+    "SEGMENT_GAP",
+    "DRIVER_MIN_CHANGE",
+    "restrict_contacts",
+    "InterfaceSegment",
+    "PAEFootprint",
+    "InterfaceLocalisation",
+    "localise_interface",
+    "format_localisation_report",
+    "plot_interface_localisation",
+    "report_localisation",
+    "show_localisation",
     # plotting: style and palette
     "NOTEBOOK_RC_PARAMS",
     "apply_plot_style",
@@ -6700,6 +6713,544 @@ def format_diagnostic_report(
 
 
 # ---------------------------------------------------------------------------
+# Interface localisation (Section 7.5)
+# ---------------------------------------------------------------------------
+# Section 7.4 says *that* two scores disagree and which ingredient differs.
+# This section says *where*: which contacts and which sequence segments the
+# difference comes from, so a reader can point at residues rather than at a
+# formula.
+#
+# Nothing here is a new score. Every pDockQ and pDockQ2 below is produced by the
+# validated `compute_pdockq` / `compute_pdockq2` run on a subset of the same
+# contacts, so a localised number can never drift from the headline one.
+#
+# Why this section exists. On real dimers the commonest cause of "ipSAE high,
+# pDockQ2 low" is a low-confidence segment (a loop, an insertion, a terminus)
+# that the model leaves within 8 Angstrom of the partner. pDockQ2 averages pLDDT
+# and PAE over every contact, unweighted, so those contacts pull it down; ipSAE
+# reads only PAE below 10 Angstrom and never sees them. Against experimental
+# structures, such residues are usually unresolved in the crystal too. The
+# notebook previously reported the gap at the level of the formula ("the gap is
+# the PAE at those contacts") and left the residues to be found by hand.
+
+LOCALISATION_PLDDT_CUTOFF: float = 70.0
+"""A contact is in the confident core when **both** residues have pLDDT at or
+above this. 70 is AlphaFold's own boundary between "confident" and "low"."""
+
+SEGMENT_GAP: int = 4
+"""Interface residues of one chain are grouped into a segment when no more than
+this many non-interface residues separate them. Small enough that two surface
+elements stay apart, large enough that a helix face with every third residue
+in contact reads as one segment."""
+
+DRIVER_MIN_CHANGE: float = 0.05
+"""A segment is reported as a driver only when removing it raises pDockQ2 by at
+least this much. Smaller changes are within what removing any handful of
+contacts does."""
+
+
+def restrict_contacts(contacts: InterfaceContacts, keep: np.ndarray) -> InterfaceContacts:
+    """
+    The same `InterfaceContacts` with only the contact pairs where `keep` is true.
+
+    The distance matrix and cutoff are unchanged; the contact mask and both
+    per-chain masks are recomputed, so the result can be passed to any score
+    function in place of the original.
+
+    Args:
+        contacts: The full contact set.
+        keep:     `(nx, ny)` bool, pairs to keep.
+
+    Returns:
+        A new `InterfaceContacts`.
+
+    Raises:
+        ValueError: If `keep` does not have the contact matrix's shape.
+
+    Example
+    -------
+    >>> a = ChainCoords('A', np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=np.float32),
+    ...                 np.array([1, 2], dtype=np.int32), np.array(['ALA', 'ALA']),
+    ...                 np.array([90.0, 85.0], dtype=np.float32))
+    >>> b = ChainCoords('B', np.array([[3.0, 0.0, 0.0]], dtype=np.float32),
+    ...                 np.array([1], dtype=np.int32), np.array(['ALA']),
+    ...                 np.array([88.0], dtype=np.float32))
+    >>> full = detect_interface(a, b)
+    >>> full.n_contact_pairs
+    2
+    >>> sub = restrict_contacts(full, np.array([[True], [False]]))
+    >>> sub.n_contact_pairs, sub.n_interface_residues
+    (1, 2)
+    """
+    keep = np.asarray(keep, dtype=bool)
+    if keep.shape != contacts.contact_mask.shape:
+        raise ValueError(
+            f"keep mask {keep.shape} does not match the contact matrix "
+            f"{contacts.contact_mask.shape}."
+        )
+    mask = contacts.contact_mask & keep
+    return replace(contacts, contact_mask=mask, mask_x=mask.any(axis=1), mask_y=mask.any(axis=0))
+
+
+def _index_runs(indices: np.ndarray, gap: int) -> List[np.ndarray]:
+    """Split sorted positional indices into runs no more than `gap` residues apart.
+
+    >>> [r.tolist() for r in _index_runs(np.array([1, 2, 3, 9, 10, 30]), 4)]
+    [[1, 2, 3], [9, 10], [30]]
+    >>> _index_runs(np.array([], dtype=int), 4)
+    []
+    """
+    if len(indices) == 0:
+        return []
+    breaks = np.where(np.diff(indices) > gap + 1)[0] + 1
+    return [run for run in np.split(indices, breaks)]
+
+
+@dataclass(frozen=True, eq=False)
+class InterfaceSegment:
+    """
+    One contiguous stretch of interface residues on one chain.
+
+    Attributes:
+        chain:             Chain id.
+        side:              `'x'` (rows of the ordered pair) or `'y'` (columns).
+        first:             First residue, `label_seq_id`.
+        last:              Last residue, `label_seq_id`.
+        indices:           Positional indices of the interface residues in the segment.
+        n_contact_pairs:   Contact pairs with one residue in this segment.
+        mean_plddt:        Mean pLDDT over the segment's interface residues.
+        min_plddt:         Lowest pLDDT among them.
+        mean_contact_pae:  Mean PAE over its contact pairs, both directions averaged.
+        low_confidence:    `mean_plddt` below `LOCALISATION_PLDDT_CUTOFF`.
+        pdockq2_without:   pDockQ2 with this segment's contacts removed.
+        pdockq2_change:    `pdockq2_without - pdockq2`. Positive means the segment
+                           pulls pDockQ2 down.
+        pdockq2_without_both: pDockQ2 with this segment **and** its mirror on the
+                           other chain removed, when the other chain has a segment
+                           over the same residue range (homodimers); else `None`.
+                           Removing one copy of a symmetric segment understates it,
+                           because the other copy still contributes.
+    """
+    chain: str
+    side: str
+    first: int
+    last: int
+    indices: np.ndarray
+    n_contact_pairs: int
+    mean_plddt: float
+    min_plddt: float
+    mean_contact_pae: float
+    low_confidence: bool
+    pdockq2_without: float
+    pdockq2_change: float
+    pdockq2_without_both: Optional[float] = None
+    pdockq2_reference: float = 0.0
+
+    @property
+    def best_without(self) -> float:
+        """pDockQ2 after the fullest removal available: both copies if mirrored."""
+        return self.pdockq2_without if self.pdockq2_without_both is None else self.pdockq2_without_both
+
+    @property
+    def effect(self) -> float:
+        """Rise in pDockQ2 from the fullest removal available."""
+        return self.best_without - self.pdockq2_reference
+
+    @property
+    def n_residues(self) -> int:
+        """Interface residues in the segment."""
+        return int(len(self.indices))
+
+    @property
+    def residue_range(self) -> str:
+        """`'403–414'`, or `'48'` for a single residue. En dash: a numeric range."""
+        return f"{self.first}" if self.first == self.last else f"{self.first}\u2013{self.last}"
+
+
+@dataclass(frozen=True, eq=False)
+class PAEFootprint:
+    """
+    Which inter-chain PAE cells a PAE-thresholded score reads, and how many of
+    them are interface contacts. Both directional blocks are counted.
+
+    Attributes:
+        name:            `'ipsae'` or `'lis'`.
+        pae_cutoff:      The strict cutoff the score applies.
+        n_cells:         Cells below the cutoff, both blocks.
+        n_block_cells:   All inter-chain cells, both blocks.
+        n_contact_cells: Of `n_cells`, those that are contact pairs.
+        n_contact_measurements: All contact pairs, counted once per direction.
+    """
+    name: str
+    pae_cutoff: float
+    n_cells: int
+    n_block_cells: int
+    n_contact_cells: int
+    n_contact_measurements: int
+
+    @property
+    def fraction_of_block(self) -> float:
+        """Share of the inter-chain block the score reads."""
+        return self.n_cells / self.n_block_cells if self.n_block_cells else 0.0
+
+    @property
+    def fraction_at_interface(self) -> float:
+        """Share of what the score reads that is an interface contact."""
+        return self.n_contact_cells / self.n_cells if self.n_cells else 0.0
+
+    @property
+    def contact_coverage(self) -> float:
+        """Share of the contact measurements that pass the cutoff."""
+        return self.n_contact_cells / self.n_contact_measurements if self.n_contact_measurements else 0.0
+
+
+@dataclass(frozen=True, eq=False)
+class InterfaceLocalisation:
+    """
+    Where an ordered pair's interface scores come from.
+
+    Attributes:
+        chain_x, chain_y: The ordered pair.
+        plddt_cutoff:     Confidence cutoff for the core, normally 70.
+        contact_class:    `(nx, ny)` int8: 0 no contact, 1 confident-core contact,
+                          2 contact involving a residue below `plddt_cutoff`.
+        pdockq:           pDockQ on all contacts (the headline value).
+        pdockq2:          pDockQ2 on all contacts (the headline value).
+        pdockq_core:      pDockQ on the confident core only.
+        pdockq2_core:     pDockQ2 on the confident core only.
+        segments:         Interface segments of both chains, chain x first.
+        ipsae_footprint:  What ipSAE reads (PAE < 10).
+        lis_footprint:    What LIS reads (PAE < 12).
+    """
+    chain_x: str
+    chain_y: str
+    plddt_cutoff: float
+    contact_class: np.ndarray
+    pdockq: Any
+    pdockq2: Any
+    pdockq_core: Any
+    pdockq2_core: Any
+    segments: Tuple[InterfaceSegment, ...]
+    ipsae_footprint: PAEFootprint
+    lis_footprint: PAEFootprint
+
+    @property
+    def n_contact_pairs(self) -> int:
+        return int((self.contact_class > 0).sum())
+
+    @property
+    def n_core_pairs(self) -> int:
+        """Contacts with both residues at or above `plddt_cutoff`."""
+        return int((self.contact_class == 1).sum())
+
+    @property
+    def n_low_pairs(self) -> int:
+        """Contacts involving at least one residue below `plddt_cutoff`."""
+        return int((self.contact_class == 2).sum())
+
+    @property
+    def fraction_low(self) -> float:
+        return self.n_low_pairs / self.n_contact_pairs if self.n_contact_pairs else 0.0
+
+    @property
+    def driver(self) -> Optional[InterfaceSegment]:
+        """The segment whose removal (with its mirror, on a homodimer) raises
+        pDockQ2 the most, if that rise is at least `DRIVER_MIN_CHANGE`."""
+        best = max(self.segments, key=lambda s: s.effect, default=None)
+        return best if best is not None and best.effect >= DRIVER_MIN_CHANGE else None
+
+    @property
+    def driver_explains_pdockq2(self) -> bool:
+        """pDockQ2 fails on all contacts and passes once the driver is removed."""
+        d = self.driver
+        return d is not None and self.pdockq2.score < AFDB_PDOCKQ2_MIN <= d.best_without
+
+    @property
+    def low_confidence_explains_pdockq2(self) -> bool:
+        """pDockQ2 fails on all contacts but passes on the confident core."""
+        return self.pdockq2.score < AFDB_PDOCKQ2_MIN <= self.pdockq2_core.score
+
+
+def _footprint(name: str, pair: ChainPairPAE, contact_mask: np.ndarray, cutoff: float) -> PAEFootprint:
+    valid_xy = pair.block_xy < cutoff
+    valid_yx = pair.block_yx < cutoff
+    n_pairs = int(contact_mask.sum())
+    return PAEFootprint(
+        name=name,
+        pae_cutoff=float(cutoff),
+        n_cells=int(valid_xy.sum() + valid_yx.sum()),
+        n_block_cells=int(valid_xy.size + valid_yx.size),
+        n_contact_cells=int((valid_xy & contact_mask).sum() + (valid_yx & contact_mask.T).sum()),
+        n_contact_measurements=2 * n_pairs,
+    )
+
+
+def localise_interface(
+    contacts: InterfaceContacts,
+    pair: ChainPairPAE,
+    plddt_x: np.ndarray,
+    plddt_y: np.ndarray,
+    res_ids_x: np.ndarray,
+    res_ids_y: np.ndarray,
+    plddt_cutoff: float = LOCALISATION_PLDDT_CUTOFF,
+    gap: int = SEGMENT_GAP,
+    pae_cutoff: float = PAE_CUTOFF,
+    lis_cutoff: float = LIS_CUTOFF,
+) -> InterfaceLocalisation:
+    """
+    Split an interface into the residues that drive each score.
+
+    Three views of the same contacts:
+
+    * **Confident core versus the rest.** A contact is in the core when both of
+      its residues have pLDDT at or above `plddt_cutoff`. pDockQ and pDockQ2 are
+      recomputed on the core alone. When pDockQ2 fails on all contacts and passes
+      on the core, low-confidence residues near the partner are the reason.
+    * **Segments.** Interface residues of each chain are grouped into contiguous
+      stretches, and pDockQ2 is recomputed with each stretch's contacts removed.
+      The segment whose removal raises pDockQ2 most is the `driver`.
+    * **PAE footprints.** How much of the inter-chain PAE block ipSAE and LIS
+      read, and how little of it is the interface itself.
+
+    Args:
+        contacts:     The ordered pair's `InterfaceContacts`.
+        pair:         The same pair's PAE quadrants.
+        plddt_x:      `(nx,)` pLDDT of `chain_x`.
+        plddt_y:      `(ny,)` pLDDT of `chain_y`.
+        res_ids_x:    `(nx,)` `label_seq_id` of `chain_x`, for reporting ranges.
+        res_ids_y:    `(ny,)` `label_seq_id` of `chain_y`.
+        plddt_cutoff: Core cutoff, default 70.
+        gap:          Segment gap tolerance in residues, default 4.
+        pae_cutoff:   ipSAE's PAE cutoff, default 10.
+        lis_cutoff:   LIS's PAE cutoff, default 12.
+
+    Returns:
+        An `InterfaceLocalisation`.
+
+    Raises:
+        ValueError: If the contacts and the PAE pair name different chains, or an
+            array length does not match its chain.
+
+    Example
+    -------
+    Two contacts far apart in sequence: A1-B1 is confident, A7-B7 involves a
+    pLDDT-40 residue with high PAE. pDockQ2 on both is pulled below the AFDB
+    cutoff by the second; on the confident core alone it is not.
+
+    >>> xa = np.array([[0, 0, 0]] + [[100.0 * k, 0, 0] for k in range(1, 6)] + [[40, 0, 0]],
+    ...               dtype=np.float32)
+    >>> xb = xa.copy(); xb[:, 1] = 3.0; xb[1:6, 1] = 60.0
+    >>> a = ChainCoords('A', xa, np.arange(1, 8, dtype=np.int32), np.array(['ALA'] * 7),
+    ...                 np.array([95, 90, 90, 90, 90, 90, 40], dtype=np.float32))
+    >>> b = ChainCoords('B', xb, np.arange(1, 8, dtype=np.int32), np.array(['ALA'] * 7),
+    ...                 np.full(7, 95, dtype=np.float32))
+    >>> contacts = detect_interface(a, b)
+    >>> contacts.contact_pairs
+    [(0, 0), (6, 6)]
+    >>> block = np.full((7, 7), 30.0, dtype=np.float32); block[0, 0] = 1.0; block[6, 6] = 25.0
+    >>> pae = ChainPairPAE('A', 'B', block, block.T.copy(),
+    ...                    np.zeros((7, 7), dtype=np.float32), np.zeros((7, 7), dtype=np.float32))
+    >>> loc = localise_interface(contacts, pae, a.plddt, b.plddt, a.res_ids, b.res_ids)
+    >>> loc.n_contact_pairs, loc.n_core_pairs, loc.n_low_pairs
+    (2, 1, 1)
+    >>> round(loc.pdockq2.score, 3), round(loc.pdockq2_core.score, 3)
+    (0.072, 0.88)
+    >>> loc.low_confidence_explains_pdockq2
+    True
+    >>> [(s.chain, s.residue_range, s.low_confidence) for s in loc.segments]
+    [('A', '1', False), ('A', '7', True), ('B', '1', False), ('B', '7', False)]
+    >>> loc.driver.chain, loc.driver.residue_range
+    ('A', '7')
+    """
+    if (contacts.chain_x, contacts.chain_y) != (pair.chain_x, pair.chain_y):
+        raise ValueError(
+            f"Contacts are for {contacts.chain_x}->{contacts.chain_y} but the PAE "
+            f"pair is {pair.chain_x}->{pair.chain_y}."
+        )
+    nx, ny = contacts.contact_mask.shape
+    for name, array, n in (("plddt_x", plddt_x, nx), ("plddt_y", plddt_y, ny),
+                           ("res_ids_x", res_ids_x, nx), ("res_ids_y", res_ids_y, ny)):
+        if len(array) != n:
+            raise ValueError(f"{name} has length {len(array)}, expected {n}.")
+    plddt_x = np.asarray(plddt_x, dtype=float)
+    plddt_y = np.asarray(plddt_y, dtype=float)
+    mask = contacts.contact_mask
+
+    core = mask & (plddt_x >= plddt_cutoff)[:, None] & (plddt_y >= plddt_cutoff)[None, :]
+    contact_class = np.where(core, 1, np.where(mask, 2, 0)).astype(np.int8)
+
+    pdockq_full = compute_pdockq(contacts, plddt_x, plddt_y)
+    pdockq2_full = compute_pdockq2(contacts, pair, plddt_x, plddt_y)
+    core_contacts = restrict_contacts(contacts, core)
+    pdockq_core = compute_pdockq(core_contacts, plddt_x, plddt_y)
+    pdockq2_core = compute_pdockq2(core_contacts, pair, plddt_x, plddt_y)
+
+    contact_pae = (np.asarray(pair.block_xy, dtype=float) + np.asarray(pair.block_yx, dtype=float).T) / 2.0
+
+    def pdockq2_without(selected: np.ndarray) -> float:
+        return float(compute_pdockq2(restrict_contacts(contacts, ~selected), pair, plddt_x, plddt_y).score)
+
+    drafts = []
+    for side, chain, chain_mask, plddt, res_ids in (
+            ("x", contacts.chain_x, contacts.mask_x, plddt_x, res_ids_x),
+            ("y", contacts.chain_y, contacts.mask_y, plddt_y, res_ids_y)):
+        for run in _index_runs(np.where(chain_mask)[0], gap):
+            selected = np.zeros_like(mask)
+            if side == "x":
+                selected[run, :] = mask[run, :]
+            else:
+                selected[:, run] = mask[:, run]
+            drafts.append((side, chain, run, plddt, res_ids, selected))
+
+    by_range = {(side, int(res_ids[run[0]]), int(res_ids[run[-1]])): selected
+                for side, _, run, _, res_ids, selected in drafts}
+    segments: List[InterfaceSegment] = []
+    for side, chain, run, plddt, res_ids, selected in drafts:
+        first, last = int(res_ids[run[0]]), int(res_ids[run[-1]])
+        mirror = by_range.get(("y" if side == "x" else "x", first, last))
+        without = pdockq2_without(selected)
+        mean_plddt = float(plddt[run].mean())
+        segments.append(InterfaceSegment(
+            chain=chain, side=side, first=first, last=last,
+            indices=run, n_contact_pairs=int(selected.sum()),
+            mean_plddt=mean_plddt, min_plddt=float(plddt[run].min()),
+            mean_contact_pae=float(contact_pae[selected].mean()),
+            low_confidence=mean_plddt < plddt_cutoff,
+            pdockq2_without=without,
+            pdockq2_change=without - float(pdockq2_full.score),
+            pdockq2_without_both=None if mirror is None else pdockq2_without(selected | mirror),
+            pdockq2_reference=float(pdockq2_full.score),
+        ))
+
+    return InterfaceLocalisation(
+        chain_x=contacts.chain_x, chain_y=contacts.chain_y, plddt_cutoff=float(plddt_cutoff),
+        contact_class=contact_class,
+        pdockq=pdockq_full, pdockq2=pdockq2_full,
+        pdockq_core=pdockq_core, pdockq2_core=pdockq2_core,
+        segments=tuple(segments),
+        ipsae_footprint=_footprint("ipsae", pair, mask, pae_cutoff),
+        lis_footprint=_footprint("lis", pair, mask, lis_cutoff),
+    )
+
+
+def format_localisation_report(
+    loc: InterfaceLocalisation,
+    label_x: str = "Chain X",
+    label_y: str = "Chain Y",
+    max_segments: int = 12,
+) -> str:
+    """
+    Section 7.5 as text: the core-versus-rest split, the segments, the driver,
+    what ipSAE and LIS read, and a reading that says what can and cannot be
+    concluded.
+
+    Segments are listed by their effect on pDockQ2, largest first. Ranges are
+    `label_seq_id`, the numbering used everywhere else in this notebook.
+    """
+    labels = {loc.chain_x: label_x, loc.chain_y: label_y}
+    lines = ["INTERFACE LOCALISATION: which residues drive the scores", "─" * 65]
+    n = loc.n_contact_pairs
+    if n == 0:
+        lines.append("No inter-chain contacts within the cutoff; there is nothing to localise.")
+        lines.append("pDockQ and pDockQ2 are 0.0 by definition.")
+        return "\n".join(lines)
+    lines.append(f"Contact pairs (CB–CB within the interface cutoff): {n}")
+    lines.append(f"  confident core (both residues pLDDT >= {loc.plddt_cutoff:.0f}): "
+                 f"{loc.n_core_pairs} ({loc.n_core_pairs / n:.0%})")
+    lines.append(f"  involving a low-confidence residue:            "
+                 f"{loc.n_low_pairs} ({loc.fraction_low:.0%})")
+    lines.append("")
+    best, core = loc.pdockq2.winning_direction, loc.pdockq2_core.winning_direction
+    lines.append(f"{'':22s}{'all contacts':>14s}{'confident core':>16s}")
+    lines.append(f"{'pDockQ2':22s}{loc.pdockq2.score:>14.3f}{loc.pdockq2_core.score:>16.3f}"
+                 f"   (AFDB cutoff {AFDB_PDOCKQ2_MIN:.2f})")
+    lines.append(f"{'  mean pLDDT':22s}{best.mean_plddt:>14.1f}"
+                 f"{(core.mean_plddt if loc.n_core_pairs else float('nan')):>16.1f}")
+    lines.append(f"{'  mean ptm at contacts':22s}{best.mean_ptm:>14.2f}"
+                 f"{(core.mean_ptm if loc.n_core_pairs else float('nan')):>16.2f}")
+    lines.append(f"{'pDockQ':22s}{loc.pdockq.score:>14.3f}{loc.pdockq_core.score:>16.3f}")
+    lines.append("")
+
+    ordered = sorted(loc.segments, key=lambda s: (-s.effect, s.side))
+    mirrored = any(s.pdockq2_without_both is not None for s in loc.segments)
+    lines.append(f"Interface segments (residues grouped when at most {SEGMENT_GAP} apart), "
+                 f"by effect on pDockQ2:")
+    lines.append(f"  {'chain':<12s}{'residues':>12s}{'res':>5s}{'contacts':>9s}"
+                 f"{'pLDDT':>7s}{'PAE':>6s}{'without it':>12s}"
+                 + (f"{'without both copies':>21s}" if mirrored else ""))
+    for seg in ordered[:max_segments]:
+        both = ("" if not mirrored else
+                f"{'':>21s}" if seg.pdockq2_without_both is None else
+                f"{seg.pdockq2_without_both:>21.3f}")
+        flag = "  low pLDDT" if seg.low_confidence else ""
+        lines.append(f"  {labels.get(seg.chain, seg.chain):<12s}{seg.residue_range:>12s}"
+                     f"{seg.n_residues:>5d}{seg.n_contact_pairs:>9d}{seg.mean_plddt:>7.1f}"
+                     f"{seg.mean_contact_pae:>6.1f}{seg.pdockq2_without:>12.3f}{both}{flag}")
+    if len(ordered) > max_segments:
+        lines.append(f"  ... and {len(ordered) - max_segments} segments with smaller effects.")
+    lines.append(f"  (pLDDT is the segment's mean; PAE is the mean PAE at its contacts, Å.)")
+    lines.append("")
+
+    driver = loc.driver
+    if driver is not None:
+        name = f"{labels.get(driver.chain, driver.chain)} {driver.residue_range}"
+        how = "with its copy on the other chain " if driver.pdockq2_without_both is not None else ""
+        lines.append(
+            f"Largest driver: {name} (mean pLDDT {driver.mean_plddt:.0f}, PAE at its contacts "
+            f"{driver.mean_contact_pae:.1f} Å). Removing its contacts {how}takes pDockQ2 from "
+            f"{loc.pdockq2.score:.3f} to {driver.best_without:.3f}.")
+    else:
+        lines.append(f"No single segment changes pDockQ2 by {DRIVER_MIN_CHANGE:.2f} or more when removed.")
+    lines.append("")
+
+    ips, lis = loc.ipsae_footprint, loc.lis_footprint
+    lines.append("What the PAE-thresholded scores read:")
+    for fp, label in ((ips, "ipSAE"), (lis, "LIS")):
+        lines.append(
+            f"  {label:<6s} reads {fp.n_cells:,} inter-chain PAE cells below {fp.pae_cutoff:.0f} Å "
+            f"({fp.fraction_of_block:.0%} of the block); {fp.n_contact_cells} of them are interface "
+            f"contacts ({fp.fraction_at_interface:.2%} of what it reads), covering "
+            f"{fp.contact_coverage:.0%} of the {fp.n_contact_measurements} directional contact measurements.")
+    lines.append("")
+
+    lines.append("Reading:")
+    cutoff = AFDB_PDOCKQ2_MIN
+    uncertain = ("The model places these residues near the partner without confidence; whether "
+                 "they belong at the interface, elsewhere, or nowhere fixed is not something these "
+                 "scores can say.")
+    if loc.pdockq2.score >= cutoff:
+        lines.append("  pDockQ2 passes on all contacts; no part of the interface pulls it below its cutoff.")
+    elif loc.driver_explains_pdockq2:
+        d = loc.driver
+        name = f"{labels.get(d.chain, d.chain)} {d.residue_range}"
+        if d.low_confidence:
+            cause = f"its residues have low pLDDT (mean {d.mean_plddt:.0f})"
+        else:
+            cause = (f"its residues are individually confident (mean pLDDT {d.mean_plddt:.0f}) but "
+                     f"their placement against the partner is not (PAE {d.mean_contact_pae:.1f} Å)")
+        lines.append(f"  pDockQ2 is below its cutoff because of one segment, {name}: {cause}. "
+                     f"Without it pDockQ2 is {d.best_without:.2f}. {uncertain}")
+    elif loc.low_confidence_explains_pdockq2:
+        lines.append("  pDockQ2 is below its cutoff because of low-confidence residues spread across the "
+                     f"contact set. On the confident contacts alone it is {loc.pdockq2_core.score:.2f}. "
+                     + uncertain)
+    elif loc.n_core_pairs == 0:
+        lines.append("  No contact has both residues at pLDDT 70 or above: the whole interface is low "
+                     "confidence, so there is no confident core to fall back on.")
+    else:
+        lines.append("  pDockQ2 stays below its cutoff on the confident core and without any single "
+                     "segment, so no one region explains it: the contacts as a whole carry high PAE, "
+                     "or are few.")
+    lines.append(
+        "  ipSAE and LIS read confident relative placement across the whole chain pair, and only a "
+        "small share of what they read is the interface itself. A high ipSAE says the chains are "
+        "confidently placed, not that the contacts are well resolved, and none of these scores can "
+        "say whether the interface is correct.")
+    lines.append("─" * 65)
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Plotting
 # ---------------------------------------------------------------------------
 # One `plot_*` function per figure, each returning a `matplotlib` `Figure` and
@@ -8539,6 +9090,92 @@ def plot_threshold_margins(
         ax.spines[spine].set_visible(False)
 
     fig.tight_layout()
+    return fig
+
+
+def plot_interface_localisation(
+    loc: "InterfaceLocalisation",
+    label_x: str = "Chain X",
+    label_y: str = "Chain Y",
+    max_segments: int = 16,
+    figsize: Tuple[float, float] = (12.0, 5.0),
+) -> Figure:
+    """
+    Section 7.5 figure: which interface segments drive pDockQ2.
+
+    Left: one bar per interface segment, length = contact pairs, colour =
+    AlphaFold's pLDDT band of the segment's mean pLDDT, annotated with pDockQ2
+    when that segment's contacts are removed. Segments are ordered by that
+    effect, largest first, so the driver is at the top. Right: pDockQ2 on all
+    contacts against the confident core (both residues pLDDT >= 70), with the
+    AFDB cutoff drawn.
+
+    Args:
+        loc:          From `localise_interface`.
+        label_x:      Display label of `loc.chain_x`.
+        label_y:      Display label of `loc.chain_y`.
+        max_segments: Most segments drawn, those with the largest effect.
+        figsize:      Figure size in inches.
+
+    Returns:
+        A bare `Figure`.
+    """
+    from matplotlib.patches import Patch
+
+    labels = {loc.chain_x: label_x, loc.chain_y: label_y}
+    ordered = sorted(loc.segments, key=lambda seg: (-seg.effect, seg.side))
+    shown = ordered[:max_segments]
+    height = max(figsize[1], 1.2 + 0.34 * len(shown))
+    fig = Figure(figsize=(figsize[0], height), layout='constrained')
+    grid = fig.add_gridspec(1, 2, width_ratios=(2.4, 1.0))
+    ax = fig.add_subplot(grid[0, 0])
+    ax_bar = fig.add_subplot(grid[0, 1])
+
+    if not shown:
+        ax.text(0.5, 0.5, "No inter-chain contacts", ha='center', va='center', transform=ax.transAxes)
+        ax.set_axis_off()
+    else:
+        y = np.arange(len(shown))[::-1]
+        counts = [seg.n_contact_pairs for seg in shown]
+        colours = [plddt_band_colour(seg.mean_plddt) for seg in shown]
+        ax.barh(y, counts, color=colours, edgecolor='#37474F', linewidth=0.6)
+        ax.set_yticks(y)
+        ax.set_yticklabels([f"{labels.get(seg.chain, seg.chain)} {seg.residue_range}" for seg in shown])
+        top = max(counts)
+        for yi, seg in zip(y, shown):
+            both = "" if seg.pdockq2_without_both is None else f", both copies {seg.pdockq2_without_both:.2f}"
+            ax.text(seg.n_contact_pairs + top * 0.02, yi,
+                    f"pDockQ2 without: {seg.pdockq2_without:.2f}{both}",
+                    va='center', fontsize=8.5, color='#263238')
+        ax.set_xlim(0, top * 2.1)
+        ax.set_xlabel("Contact pairs involving the segment")
+        more = f" (top {len(shown)} of {len(ordered)})" if len(ordered) > len(shown) else ""
+        ax.set_title(f"Interface segments by effect on pDockQ2{more}", fontsize=11)
+        handles = [Patch(facecolor=colour, edgecolor='#37474F', label=label)
+                   for _, colour, label in PLDDT_BANDS]
+        ax.legend(handles=handles, title="mean pLDDT", fontsize=8, title_fontsize=8.5,
+                  loc='lower right', frameon=False)
+        for side in ('top', 'right'):
+            ax.spines[side].set_visible(False)
+
+    values = [loc.pdockq2.score, loc.pdockq2_core.score]
+    names = [f"all contacts\n(n = {loc.n_contact_pairs})",
+             f"confident core\n(n = {loc.n_core_pairs})"]
+    bar_colours = ['#90A4AE', '#1565C0']
+    ax_bar.bar(range(2), values, color=bar_colours, width=0.6)
+    for xi, value in enumerate(values):
+        ax_bar.text(xi, value + 0.02, f"{value:.2f}", ha='center', fontsize=10)
+    ax_bar.axhline(AFDB_PDOCKQ2_MIN, color='#C62828', linestyle='--', linewidth=1.2)
+    ax_bar.text(-0.45, AFDB_PDOCKQ2_MIN + 0.01, f"AFDB cutoff {AFDB_PDOCKQ2_MIN:.2f}", color='#C62828',
+                va='bottom', ha='left', fontsize=8.5)
+    ax_bar.set_xticks(range(2))
+    ax_bar.set_xticklabels(names, fontsize=9)
+    ax_bar.set_ylim(0, max(1.0, max(values) + 0.12))
+    ax_bar.set_ylabel("pDockQ2")
+    ax_bar.set_title(f"pDockQ2: all vs confident core\n(core: both residues pLDDT >= {loc.plddt_cutoff:.0f})",
+                     fontsize=11)
+    for side in ('top', 'right'):
+        ax_bar.spines[side].set_visible(False)
     return fig
 
 
@@ -11463,6 +12100,7 @@ class DimerSession:
     results: Dict[str, Any] = field(default_factory=dict)
     scores: Dict[str, float] = field(default_factory=dict)
     summary: Any = None
+    localisation: Any = None
 
     @property
     def nx(self) -> int:
@@ -11793,6 +12431,25 @@ def report_diagnostics(session: DimerSession) -> None:
     print(format_interface_statistics(session.contacts, session.plddt_stats,
                                       label_x=session.short_x, label_y=session.short_y))
     print(format_references())
+
+
+def report_localisation(session: DimerSession) -> None:
+    """7.5. Which residues drive the scores. Reads the contacts, PAE pair and pLDDT
+    every earlier section used, and recomputes pDockQ and pDockQ2 only on subsets of
+    those contacts with the same validated functions, so nothing here can disagree
+    with Section 4."""
+    session.localisation = loc = localise_interface(
+        session.contacts, session.pair, session.plddt_x, session.plddt_y,
+        session.chains[session.chain_x].res_ids, session.chains[session.chain_y].res_ids,
+    )
+    print(format_localisation_report(loc, label_x=session.short_x, label_y=session.short_y))
+
+
+def show_localisation(session: DimerSession) -> None:
+    if session.localisation is None:
+        report_localisation(session)
+    _display(plot_interface_localisation(session.localisation,
+                                         label_x=session.short_x, label_y=session.short_y))
 
 
 def _display(obj) -> None:

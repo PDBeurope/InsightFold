@@ -11,7 +11,7 @@ python scripts/dimerdx.py views <dir>      # writes <dir>/figures/*.png and figu
 ```
 
 ## Output
-`pae_matrix.png`, `contact_map.png`, `score_masks.png`, `residue_profiles.png`, `threshold_margins.png`. `views.json` lists what was written and any figure that failed; one failure does not stop the others.
+`pae_matrix.png`, `contact_map.png`, `score_masks.png`, `residue_profiles.png`, `threshold_margins.png`, `localisation.png` (interface stretches by effect on pDockQ2, and pDockQ2 on all contacts against the confident core). `views.json` lists what was written and any figure that failed; one failure does not stop the others.
 
 ## Things to know
 - This is the slowest prediction-side step and the only one that needs `matplotlib` and `seaborn`. Leave it out of bulk runs (`--steps` in `dimer-workflows`).
