@@ -24,6 +24,11 @@ with its own dependency rules: `zstandard` (FTP models), `gemmi`, `DockQ` and
 `biopython` (experimental comparison) are imported lazily, inside the step that
 needs them, so the prediction-only steps need only numpy and requests.
 
+Every number in every step file, in `record.json` and in `cohort.tsv` is stored
+at full precision: downstream code compares them with band cutoffs, and rounding
+once moved values across them. Only the summary the command line prints is
+rounded, for reading.
+
 Run `python -m insightfold.dimer_pipeline --help`.
 """
 
@@ -110,11 +115,43 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
-def _r(value: Any, digits: int = 4) -> Optional[float]:
+def _num(value: Any) -> Optional[float]:
+    """
+    A number for a step JSON, at **full precision**: a Python float, or `None` for
+    a missing or NaN value. Nothing stored is ever rounded, because a stored
+    value is compared against band cutoffs downstream, and rounding moved values
+    across them (0.229999 stored as 0.23 turned pDockQ green). Round only when
+    printing for a person (`_display`).
+
+    A value just under a cutoff stays under it after a round trip through a
+    step JSON:
+
+    >>> import tempfile
+    >>> path = Path(tempfile.mkdtemp()) / "scores.json"
+    >>> value = _num(np.float64(0.2299999))
+    >>> _ = _write_json(path, _envelope("scores", "AF-test", scores={"pdockq2": value}))
+    >>> stored = _read_json(path)["scores"]["pdockq2"]
+    >>> stored, stored < PDOCKQ2_CUTOFF, quadrant(0.61, stored)
+    (0.2299999, True, 'ipsae_only')
+    >>> _num(np.float32(0.1)) == float(np.float32(0.1)), _num(float("nan")), _num(None)
+    (True, None, None)
+    """
     if value is None:
         return None
     value = float(value)
-    return None if np.isnan(value) else round(value, digits)
+    return None if np.isnan(value) else value
+
+
+def _display(value: Any, digits: int = 4) -> Any:
+    """Round floats for a person reading the command line's summary, recursively.
+    Files are never written through this."""
+    if isinstance(value, float):
+        return round(value, digits)
+    if isinstance(value, dict):
+        return {k: _display(v, digits) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_display(v, digits) for v in value]
+    return value
 
 
 def _envelope(step: str, model_id: str, **data: Any) -> Dict[str, Any]:
@@ -499,7 +536,7 @@ def step_verify(model_id: str, cif: Path, pae: Path, out: Path) -> Dict[str, Any
         coords = session.chains[chain_id]
         label = session.identity.label(chain_id)
         chains.append({"chain": chain_id, "n_residues": coords.n_residues, "name": label.full,
-                       "short_name": label.short, "mean_plddt": _r(coords.plddt.mean(), 2),
+                       "short_name": label.short, "mean_plddt": _num(coords.plddt.mean()),
                        "sequence_key": "".join(coords.res_names.tolist())})
     same = chains[0]["sequence_key"] == chains[1]["sequence_key"]
     for chain in chains:
@@ -507,7 +544,7 @@ def step_verify(model_id: str, cif: Path, pae: Path, out: Path) -> Dict[str, Any
     return _write_json(out, _envelope(
         "verify", model_id, chains=chains, n_chains=2, same_sequence=same,
         kind="homodimer" if same else "heterodimer",
-        max_pae=_r(session.pae.max_pae, 2), notes=list(getattr(session.identity, "notes", []) or [])))
+        max_pae=_num(session.pae.max_pae), notes=list(getattr(session.identity, "notes", []) or [])))
 
 
 # -- step 3: interface -------------------------------------------------------
@@ -528,17 +565,17 @@ def _interface_payload(session) -> Dict[str, Any]:
         "dist_cutoff": float(contacts.dist_cutoff),
         "n_contact_pairs": n_pairs,
         "n_interface_residues": [int(in_x.sum()), int(in_y.sum())],
-        "interface_fraction_of_chain": [_r(in_x.mean()), _r(in_y.mean())],
+        "interface_fraction_of_chain": [_num(in_x.mean()), _num(in_y.mean())],
         "interface_residues": [_ranges(chain_x.res_ids[in_x]), _ranges(chain_y.res_ids[in_y])],
-        "min_distance": _r(contacts.dist_matrix.min(), 2),
-        "interface_plddt_mean": _r(interface_plddt.mean(), 2) if interface_plddt.size else None,
+        "min_distance": _num(contacts.dist_matrix.min()),
+        "interface_plddt_mean": _num(interface_plddt.mean()) if interface_plddt.size else None,
         "interface_plddt_below_70": int((interface_plddt < 70).sum()),
-        "contact_pae_mean": _r(contact_pae.mean(), 2) if n_pairs else None,
-        "contact_pae_median": _r(np.median(contact_pae), 2) if n_pairs else None,
-        "contact_pae_max": _r(contact_pae.max(), 2) if n_pairs else None,
-        "interchain_pae_median": _r(np.median(both), 2),
-        "interchain_pae_fraction_below_10": _r((both < 10).mean()),
-        "interchain_pae_fraction_below_12": _r((both < 12).mean()),
+        "contact_pae_mean": _num(contact_pae.mean()) if n_pairs else None,
+        "contact_pae_median": _num(np.median(contact_pae)) if n_pairs else None,
+        "contact_pae_max": _num(contact_pae.max()) if n_pairs else None,
+        "interchain_pae_median": _num(np.median(both)),
+        "interchain_pae_fraction_below_10": _num((both < 10).mean()),
+        "interchain_pae_fraction_below_12": _num((both < 12).mean()),
         "clashes": _clash_payload(session),
     }
 
@@ -598,22 +635,22 @@ def _directional(result) -> Dict[str, Optional[float]]:
         value = getattr(part, "score", None)
         if value is None:
             value = getattr(part, "value", None)
-        out[side] = _r(value) if value is not None else None
+        out[side] = _num(value) if value is not None else None
     return out
 
 
 def _scores_payload(session, cif_text: str) -> Dict[str, Any]:
     results = session.results
-    scores = {name: _r(value) for name, value in session.scores.items()}
+    scores = {name: _num(value) for name, value in session.scores.items()}
     pdockq2, pdockq, lis, ipsae = results["pdockq2"], results["pdockq"], results["lis"], results["ipsae"]
     best = pdockq2.forward if pdockq2.forward.score >= pdockq2.reverse.score else pdockq2.reverse
     ingredients = {
         "pdockq_n_contact_pairs": int(pdockq.n_contact_pairs),
-        "pdockq_mean_interface_plddt": _r(pdockq.mean_plddt, 2),
-        "pdockq_x": _r(pdockq.x, 2),
-        "pdockq2_mean_interface_plddt": _r(best.mean_plddt, 2),
-        "pdockq2_mean_ptm": _r(best.mean_ptm),
-        "pdockq2_x": _r(best.x, 2),
+        "pdockq_mean_interface_plddt": _num(pdockq.mean_plddt),
+        "pdockq_x": _num(pdockq.x),
+        "pdockq2_mean_interface_plddt": _num(best.mean_plddt),
+        "pdockq2_mean_ptm": _num(best.mean_ptm),
+        "pdockq2_x": _num(best.x),
         "ipsae_n0dom": [int(ipsae.n0dom_xy), int(ipsae.n0dom_yx)],
         "ipsae_pae_cutoff": float(ipsae.pae_cutoff),
         "lis_cutoff": float(lis.lis_cutoff),
@@ -628,12 +665,12 @@ def _scores_payload(session, cif_text: str) -> Dict[str, Any]:
     for name, (ab, ba) in PUBLISHED_NAMES.items():
         if ab in published and ba in published and scores.get(name) is not None:
             reference = max(published[ab], published[ba])
-            check[name] = {"published": _r(reference), "computed": scores[name],
-                           "abs_diff": _r(abs(reference - scores[name]))}
+            check[name] = {"published": _num(reference), "computed": scores[name],
+                           "abs_diff": _num(abs(reference - scores[name]))}
     if "LIS_AB" in published and "LIS_BA" in published:
         reference = (published["LIS_AB"] + published["LIS_BA"]) / 2
-        check["lis"] = {"published": _r(reference), "computed": scores["lis"],
-                        "abs_diff": _r(abs(reference - scores["lis"]))}
+        check["lis"] = {"published": _num(reference), "computed": scores["lis"],
+                        "abs_diff": _num(abs(reference - scores["lis"]))}
     return {
         "scores": scores, "directional": directional, "ingredients": ingredients,
         "published_in_mmcif": {k: published[k] for k in sorted(published)},
@@ -658,18 +695,18 @@ def _localisation_payload(session) -> Dict[str, Any]:
     def segment(seg) -> Dict[str, Any]:
         return {"chain": seg.chain, "residues": seg.residue_range, "first": seg.first, "last": seg.last,
                 "n_residues": seg.n_residues, "n_contact_pairs": seg.n_contact_pairs,
-                "mean_plddt": _r(seg.mean_plddt, 2), "min_plddt": _r(seg.min_plddt, 2),
-                "mean_contact_pae": _r(seg.mean_contact_pae, 2), "low_plddt": bool(seg.low_confidence),
-                "pdockq2_without": _r(seg.pdockq2_without),
-                "pdockq2_without_both_copies": _r(seg.pdockq2_without_both),
-                "effect": _r(seg.effect)}
+                "mean_plddt": _num(seg.mean_plddt), "min_plddt": _num(seg.min_plddt),
+                "mean_contact_pae": _num(seg.mean_contact_pae), "low_plddt": bool(seg.low_confidence),
+                "pdockq2_without": _num(seg.pdockq2_without),
+                "pdockq2_without_both_copies": _num(seg.pdockq2_without_both),
+                "effect": _num(seg.effect)}
 
     def footprint(fp) -> Dict[str, Any]:
         return {"pae_cutoff": fp.pae_cutoff, "n_cells": fp.n_cells,
-                "fraction_of_block": _r(fp.fraction_of_block),
+                "fraction_of_block": _num(fp.fraction_of_block),
                 "n_contact_cells": fp.n_contact_cells,
-                "fraction_at_interface": _r(fp.fraction_at_interface, 6),
-                "contact_coverage": _r(fp.contact_coverage)}
+                "fraction_at_interface": _num(fp.fraction_at_interface),
+                "contact_coverage": _num(fp.contact_coverage)}
 
     if loc.pdockq2.score >= ciu_pdockq2_cutoff():
         reading = "pdockq2_passes"
@@ -688,9 +725,9 @@ def _localisation_payload(session) -> Dict[str, Any]:
         if session.scores else None,
         "plddt_cutoff": loc.plddt_cutoff,
         "n_contact_pairs": loc.n_contact_pairs, "n_core_pairs": loc.n_core_pairs,
-        "n_low_plddt_pairs": loc.n_low_pairs, "fraction_low_plddt_pairs": _r(loc.fraction_low),
-        "pdockq2": _r(loc.pdockq2.score), "pdockq2_core": _r(loc.pdockq2_core.score),
-        "pdockq": _r(loc.pdockq.score), "pdockq_core": _r(loc.pdockq_core.score),
+        "n_low_plddt_pairs": loc.n_low_pairs, "fraction_low_plddt_pairs": _num(loc.fraction_low),
+        "pdockq2": _num(loc.pdockq2.score), "pdockq2_core": _num(loc.pdockq2_core.score),
+        "pdockq": _num(loc.pdockq.score), "pdockq_core": _num(loc.pdockq_core.score),
         "reading": reading,
         "driver": None if driver is None else {**segment(driver), "label": labels.get(driver.chain, driver.chain)},
         "segments": [segment(seg) for seg in sorted(loc.segments, key=lambda seg: -seg.effect)],
@@ -708,9 +745,9 @@ def step_diagnose(model_id: str, cif: Path, pae: Path, out: Path,
     """Sections 5 and 7: bands, the AFDB joint rule, and where the scores disagree."""
     session, text = build_session(model_id, cif, pae, upto="diagnose")
     summary = session.summary
-    rows = [{"name": row.name, "value": _r(row.value), "band": str(row.label),
+    rows = [{"name": row.name, "value": _num(row.value), "band": str(row.label),
              "colour": str(getattr(row.colour, "name", row.colour)).lower(),
-             "green_at": _r(row.green), "amber_at": _r(row.amber),
+             "green_at": _num(row.green), "amber_at": _num(row.amber),
              "provenance": str(getattr(row.provenance, "name", row.provenance)),
              "independent": bool(row.independent)} for row in summary.rows]
     afdb = summary.afdb
@@ -835,7 +872,7 @@ def step_reference(model_id: str, pdb_id: str, directory: Path, assembly: Option
     pairs.sort(key=lambda pair: -pair["n_contact_pairs"])
     return _write_json(directory / "reference.json", _envelope(
         "reference", model_id, pdb_id=pdb_id.lower(), url=url, method=method,
-        resolution=_r(structure.resolution, 2) if structure.resolution else None,
+        resolution=_num(structure.resolution) if structure.resolution else None,
         assembly=assembly, protein_chains={name: len(chains[name]) for name in names},
         contacting_pairs=pairs))
 
@@ -981,18 +1018,18 @@ def _global_metrics(model_cif: Path, native_cif: Path, mapping: Dict[str, str]) 
         native_length += len(seq_n)
         per_chain[f"{model_chain}:{native_chain}"] = {
             "aligned": int(len(i_m)), "model_length": len(seq_m), "native_length": len(seq_n),
-            "sequence_identity": _r(identical / max(len(i_m), 1)),
-            "model_coverage": _r(len(i_m) / max(len(seq_m), 1)),
-            "tm_score": _r(tm_score_fixed(xyz_m[i_m], xyz_n[i_n], len(seq_n))),
+            "sequence_identity": _num(identical / max(len(i_m), 1)),
+            "model_coverage": _num(len(i_m) / max(len(seq_m), 1)),
+            "tm_score": _num(tm_score_fixed(xyz_m[i_m], xyz_n[i_n], len(seq_n))),
         }
         model_xyz.append(xyz_m[i_m])
         native_xyz.append(xyz_n[i_n])
         chain_of.append(np.full(len(i_m), index))
     model_all, native_all, chains = np.vstack(model_xyz), np.vstack(native_xyz), np.concatenate(chain_of)
     return {
-        "complex_tm_score": _r(tm_score_fixed(model_all, native_all, native_length)),
-        "lddt_ca": _r(lddt_ca(model_all, native_all, chains, "all")),
-        "interface_lddt_ca": _r(lddt_ca(model_all, native_all, chains, "interface")),
+        "complex_tm_score": _num(tm_score_fixed(model_all, native_all, native_length)),
+        "lddt_ca": _num(lddt_ca(model_all, native_all, chains, "all")),
+        "interface_lddt_ca": _num(lddt_ca(model_all, native_all, chains, "interface")),
         "chains": per_chain,
         "min_model_coverage": min(c["model_coverage"] for c in per_chain.values()),
         "min_sequence_identity": min(c["sequence_identity"] for c in per_chain.values()),
@@ -1063,10 +1100,10 @@ def step_accuracy(model_id: str, model_cif: Path, reference_cif: Path, out: Path
             mapping = {str(k): str(v) for k, v in raw["best_mapping"].items()}  # native -> model
             entry.update({
                 "mapping_native_to_model": mapping,
-                "dockq": _r(interface["DockQ"]), "dockq_class": dockq_class(interface["DockQ"]),
-                "fnat": _r(interface["fnat"]), "fnonnat": _r(interface["fnonnat"]),
-                "irmsd": _r(interface["iRMSD"], 3), "lrmsd": _r(interface["LRMSD"], 3),
-                "f1": _r(interface["F1"]), "native_contacts": int(interface["nat_total"]),
+                "dockq": _num(interface["DockQ"]), "dockq_class": dockq_class(interface["DockQ"]),
+                "fnat": _num(interface["fnat"]), "fnonnat": _num(interface["fnonnat"]),
+                "irmsd": _num(interface["iRMSD"]), "lrmsd": _num(interface["LRMSD"]),
+                "f1": _num(interface["F1"]), "native_contacts": int(interface["nat_total"]),
                 "model_contacts": int(interface["model_total"]), "clashes": int(interface["clashes"]),
             })
             try:
@@ -1116,8 +1153,8 @@ def step_collate(directory: Path) -> Dict[str, Any]:
     if "verify" in ok:
         chains = ok["verify"]["chains"]
         record.update(kind=ok["verify"]["kind"], n_res_a=chains[0]["n_residues"], n_res_b=chains[1]["n_residues"],
-                      mean_plddt=_r(sum(c["mean_plddt"] * c["n_residues"] for c in chains)
-                                    / sum(c["n_residues"] for c in chains), 2))
+                      mean_plddt=_num(sum(c["mean_plddt"] * c["n_residues"] for c in chains)
+                                      / sum(c["n_residues"] for c in chains)))
     interface = (ok.get("diagnose") or {}).get("interface") or ok.get("interface")
     if interface:
         record.update(
@@ -1371,7 +1408,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                           args.workers, args.force))}
     summary = {k: v for k, v in result.items()
                if k not in ("pairs", "bands", "published_in_mmcif", "traceback", "directional")}
-    print(json.dumps(summary, indent=1, default=_jsonable))
+    # For a person at a terminal: rounded. The files it summarises are full precision.
+    print(json.dumps(_display(json.loads(json.dumps(summary, default=_jsonable))), indent=1))
     return 0 if result.get("status", "ok") == "ok" else 1
 
 
