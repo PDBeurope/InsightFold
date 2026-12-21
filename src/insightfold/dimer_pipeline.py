@@ -748,7 +748,9 @@ def _top_residue_payload(top) -> Optional[Dict[str, Any]]:
             "res_id": top.res_id, "res_name": top.res_name,
             "direction": f"{top.chain}->{top.partner}",
             "at_interface": top.at_interface, "partner_distance": _num(top.partner_distance),
-            "patch_size": top.patch_size, "patch_interface_fraction": _num(top.patch_interface_fraction),
+            "profile_flat": top.flat,
+            "patch_size": None if top.flat else top.patch_size,
+            "patch_interface_fraction": None if top.flat else _num(top.patch_interface_fraction),
             "row_fraction_pae_ge10": _num(top.row_fraction_pae_ge_cutoff)}
 
 
@@ -1179,9 +1181,9 @@ RECORD_COLUMNS = [
     "lis_sparse_support", "reading_overlap", "reading_low_confidence_interface",
     "reading_uncertain_placement", "reading_no_pattern",
     "ipsae_top_residue", "ipsae_top_direction", "ipsae_top_at_interface", "ipsae_top_partner_distance",
-    "ipsae_patch_size", "ipsae_patch_interface_fraction",
+    "ipsae_profile_flat", "ipsae_patch_size", "ipsae_patch_interface_fraction",
     "iptm_top_residue", "iptm_top_direction", "iptm_top_at_interface", "iptm_top_partner_distance",
-    "iptm_patch_size", "iptm_patch_interface_fraction", "iptm_top_row_fraction_pae_ge10",
+    "iptm_profile_flat", "iptm_patch_size", "iptm_patch_interface_fraction", "iptm_top_row_fraction_pae_ge10",
     "n_green", "max_abs_diff_vs_published",
     "fraction_low_plddt_pairs", "pdockq2_core", "localisation_reading", "driver_segment",
     "driver_effect", "driver_mean_plddt", "driver_mean_contact_pae",
@@ -1259,6 +1261,7 @@ def step_collate(directory: Path) -> Dict[str, Any]:
                                    f"{prefix}_top_direction": top["direction"],
                                    f"{prefix}_top_at_interface": top["at_interface"],
                                    f"{prefix}_top_partner_distance": top["partner_distance"],
+                                   f"{prefix}_profile_flat": top.get("profile_flat"),
                                    f"{prefix}_patch_size": top["patch_size"],
                                    f"{prefix}_patch_interface_fraction": top["patch_interface_fraction"]})
                     if prefix == "iptm":

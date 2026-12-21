@@ -284,6 +284,7 @@ __all__ = [
     "UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE",
     "UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION",
     "SCORE_PATCH_TOLERANCE",
+    "FLAT_PROFILE_MIN_FRACTION",
     "localisation_reading",
     "contact_pae_median",
     "scores_disagree",
@@ -6876,22 +6877,24 @@ def afdb_high_confidence(ipsae_d0res: float, pdockq2: float) -> AFDBHighConfiden
     )
 
 
-OVERLAP_MIN_CLASHES: int = 10
+OVERLAP_MIN_CLASHES: int = 5
 """Backbone clashes **between the two chains** (this project's count) at or above
 which the chains are said to pass through each other (`threshold-reference.md`
-§9 and §11, reading (a)). HEURISTIC, DERIVED from the 2026-12-21 atlas analysis,
-which tested `>= 10`; provisional until the cohort rerun sets it. 10 is the
-whole-model `clash_backbone` limit of an earlier AFDB manuscript version, applied
-here to the between-chain part only. Formerly `INTERCHAIN_CLASH_LIMIT` with `>`.
-Not a confidence score: it has no traffic light and is not in `THRESHOLDS`."""
+§9 and §11, reading (a)). HEURISTIC, DERIVED from the cohort rerun of the
+2026-12-21 atlas analysis: the lowest value keeping already-explained dimers at
+5% or less flagged in both datasets (homodimers 1.4%, heterodimers 4.5%); median
+0 for explained dimers against 490 / 106 for overlap cases. Formerly
+`INTERCHAIN_CLASH_LIMIT`, 10 with `>`. Not a confidence score: it has no traffic
+light and is not in `THRESHOLDS`."""
 
 
-LIS_SPARSE_SUPPORT_FRACTION: float = 0.05
+LIS_SPARSE_SUPPORT_FRACTION: float = 0.02
 """Below this mean share of inter-chain pairs with PAE < 12 Å, LIS rests on very few
-pairs and Section 7.5 says so (`threshold-reference.md` §10). HEURISTIC: on the
-validation models it separates a released heterodimer whose green LIS comes from
-2.5-4.5% of its block from the next lowest at about 8%. Not a confidence score:
-it decides one sentence, and the numbers themselves are printed without it."""
+pairs and Section 7.5 says so (`threshold-reference.md` §10). HEURISTIC, DERIVED
+from the cohort rerun of the 2026-12-21 atlas analysis: it flags 72% / 62% of
+low-confidence-interface dimers and about 5% of already-explained ones (the
+provisional 5% flagged 16-20% of explained). Not a confidence score: it decides
+one sentence, and the numbers themselves are printed without it."""
 
 
 def lis_support_is_sparse(result: "LISResult") -> bool:
@@ -8035,7 +8038,7 @@ def contacts_inflated_by_overlap(
 #   (b) low-confidence interface  >= 90% of contacts touch a residue below pLDDT 70
 #   (c) uncertain placement       ipSAE < 0.60, interface pLDDT >= 70, median contact
 #                                 PAE >= 5 Å, < 50% low-pLDDT contacts, and not (a)
-#   (d) no known pattern          the five scores are not all one colour and nothing
+#   (d) no known pattern          at least one score green and one red, and nothing
 #                                 explains it: not (a), (b), (c), sparse LIS support,
 #                                 or a pDockQ2 localisation reading that names a cause
 #
@@ -8064,6 +8067,11 @@ UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION: float = 0.5
 SCORE_PATCH_TOLERANCE: float = 0.05
 """Residue level: residues whose per-residue value is within this of the top
 residue's, in the same direction, form the patch. HEURISTIC, DERIVED (§11)."""
+
+FLAT_PROFILE_MIN_FRACTION: float = 0.8
+"""Residue level: when the patch within `SCORE_PATCH_TOLERANCE` of the top value
+covers more than this share of the chain, the profile is flat and no residue
+stands out, so no patch size is reported (`threshold-reference.md` §11)."""
 
 _EXPLAINING_LOCALISATIONS: Tuple[str, ...] = ("one_segment", "low_plddt_contacts_spread",
                                              "no_confident_core")
@@ -8110,17 +8118,22 @@ def contact_pae_median(contacts: InterfaceContacts, pair: ChainPairPAE) -> float
 
 
 def scores_disagree(summary: "ConfidenceSummary") -> bool:
-    """True when the five independent scores (`AGREEMENT_SCORES`) are not all in one
-    colour band.
+    """True when the five independent scores (`AGREEMENT_SCORES`) include at least one
+    green **and** at least one red. An amber and green mix is not a disagreement worth
+    explaining (`threshold-reference.md` §11, set by the cohort rerun).
 
     >>> scores_disagree(summarise_scores({'ipsae_d0res': 0.9, 'iptm_d0chn': 0.9,
     ...                                   'pdockq': 0.6, 'pdockq2': 0.6, 'lis': 0.5}))
+    False
+    >>> scores_disagree(summarise_scores({'ipsae_d0res': 0.65, 'iptm_d0chn': 0.5,
+    ...                                   'pdockq': 0.6, 'pdockq2': 0.6, 'lis': 0.5}))   # amber and green
     False
     >>> scores_disagree(summarise_scores({'ipsae_d0res': 0.1, 'iptm_d0chn': 0.2,
     ...                                   'pdockq': 0.7, 'pdockq2': 0.01, 'lis': 0.0}))
     True
     """
-    return len({row.colour for row in summary.independent}) > 1
+    colours = {row.colour for row in summary.independent}
+    return "green" in colours and "red" in colours
 
 
 @dataclass(frozen=True)
@@ -8133,7 +8146,7 @@ class ScoreReadings:
         low_confidence_interface: (b) nearly every contact involves a low-pLDDT residue.
         uncertain_placement:      (c) confident chains, uncertain relative placement.
         no_pattern:               (d) the scores disagree and nothing explains it.
-        scores_disagree:          The five scores are not all one colour.
+        scores_disagree:          At least one of the five scores green and one red.
         lis_sparse:               LIS rests on very few pairs (`lis_support_is_sparse`).
         pdockq2_explained:        A pDockQ2 localisation reading names a cause.
         n_backbone_interchain:    Between-chain backbone clashes (ours), or `None`.
@@ -8190,7 +8203,7 @@ def score_readings(
         n_contact_pairs:       Contact pairs.
         contact_pae_median:    Median PAE over the contact pairs, both directions.
         interface_plddt_mean:  Mean interface pLDDT.
-        scores_disagree:       The five scores are not all one colour.
+        scores_disagree:       At least one of the five scores green and one red.
         lis_sparse:            LIS rests on very few pairs.
         pdockq2_explained:     A pDockQ2 localisation reading names a cause.
 
@@ -8199,7 +8212,7 @@ def score_readings(
 
     Example
     -------
-    (a) fires on 851 between-chain clashes and not on 9; it also blocks (c):
+    (a) fires on 851 between-chain clashes and not on 4; it also blocks (c):
 
     >>> base = dict(ipsae=0.0, fraction_low_contacts=0.02, n_contact_pairs=4072,
     ...             contact_pae_median=28.0, interface_plddt_mean=90.2, scores_disagree=True)
@@ -8209,7 +8222,7 @@ def score_readings(
 
     Without the clashes the same numbers are (c), uncertain placement:
 
-    >>> r = score_readings(n_backbone_interchain=9, **base)
+    >>> r = score_readings(n_backbone_interchain=4, **base)
     >>> r.overlap, r.uncertain_placement
     (False, True)
 
@@ -8290,6 +8303,7 @@ class TopResidue:
                              ipSAE leaves out.
         defined:             `False` when the score is 0, so no residue sets it and
                              the other fields describe nothing.
+        chain_length:        Residues in `chain`, for telling a patch from a flat profile.
     """
 
     score_name: str
@@ -8306,6 +8320,14 @@ class TopResidue:
     patch_interface_fraction: float
     row_fraction_pae_ge_cutoff: float
     defined: bool
+    chain_length: int = 0
+
+    @property
+    def flat(self) -> bool:
+        """The patch covers more than `FLAT_PROFILE_MIN_FRACTION` of the chain: the
+        profile is flat and no residue stands out."""
+        return (self.defined and self.chain_length > 0
+                and self.patch_size / self.chain_length > FLAT_PROFILE_MIN_FRACTION)
 
 
 def top_residue(
@@ -8358,6 +8380,8 @@ def top_residue(
     (True, 6.0, 2, 0.5)
     >>> round(top.row_fraction_pae_ge_cutoff, 3)
     0.667
+    >>> top.chain_length, top.flat        # 2 of 3 is not more than 80%
+    (3, False)
     """
     forward = result.winner == _DIRECTION_FORWARD
     profile = result.winning_profile
@@ -8386,6 +8410,7 @@ def top_residue(
         patch_interface_fraction=float(mask[patch].mean()) if n_patch else 0.0,
         row_fraction_pae_ge_cutoff=float((pae_row >= pae_cutoff).mean()) if pae_row.size else 0.0,
         defined=bool(defined),
+        chain_length=int(len(mask)),
     )
 
 
@@ -8406,6 +8431,15 @@ def format_top_residue(
     0.05 of it. ipTM_d0chn is lower than ipSAE (0.710) because it averages over every
     residue of B with no PAE cutoff: 62.0% of this residue's row has PAE of 10 Å or more,
     pairs ipSAE leaves out.
+
+    A flat profile names no residue and gives no patch size:
+
+    >>> flat = TopResidue('iptm_d0chn', 0.147, 'yx', 'B', 'A', 479, 480, 'VAL', True, 1.1, 773, 0.61, 1.0,
+    ...                   True, 773)
+    >>> print(format_top_residue(flat, ipsae_value=0.0))  # doctest: +NORMALIZE_WHITESPACE
+    ipTM_d0chn 0.147: the per-residue profile (B→A) is flat, with more than 80% of B within 0.05
+    of the top value, so no residue stands out. ipTM_d0chn averages over every residue of A
+    with no PAE cutoff: 100.0% of the top row has PAE of 10 Å or more.
     """
     labels = labels or {}
     name = SCORE_DISPLAY_NAMES.get(top.score_name, top.score_name)
@@ -8413,6 +8447,15 @@ def format_top_residue(
         return (f"{name} is 0: no residue has a partner pair with PAE below {pae_cutoff:.0f} Å, "
                 "so no single residue sets it.")
     chain, partner = labels.get(top.chain, top.chain), labels.get(top.partner, top.partner)
+    if top.flat:
+        text = (f"{name} {top.value:.3f}: the per-residue profile ({top.chain}→{top.partner}) is flat, "
+                f"with more than {100 * FLAT_PROFILE_MIN_FRACTION:.0f}% of {chain} within "
+                f"{SCORE_PATCH_TOLERANCE:g} of the top value, so no residue stands out.")
+        if top.score_name == "iptm_d0chn":
+            text += (f" ipTM_d0chn averages over every residue of {partner} with no PAE cutoff: "
+                     f"{_percent(top.row_fraction_pae_ge_cutoff)} of the top row has PAE of "
+                     f"{pae_cutoff:.0f} Å or more.")
+        return text
     where = ("an interface residue" if top.at_interface else
              f"which is not at the interface: its CB is {top.partner_distance:.1f} Å from the nearest "
              f"residue of {partner}")
@@ -8472,8 +8515,8 @@ def format_localisation_report(
 
     Example
     -------
-    Seven residues a side; one inter-chain pair is confident (PAE 1), so LIS rests
-    on 1 of 49 pairs in each direction:
+    Seven residues a side; no inter-chain pair has PAE below 12 Å, so LIS rests on
+    nothing:
 
     >>> xa = np.array([[0, 0, 0]] + [[100.0 * k, 0, 0] for k in range(1, 6)] + [[40, 0, 0]],
     ...               dtype=np.float32)
@@ -8482,12 +8525,12 @@ def format_localisation_report(
     ...                 np.array([95, 90, 90, 90, 90, 90, 40], dtype=np.float32))
     >>> b = ChainCoords('B', xb, np.arange(1, 8, dtype=np.int32), np.array(['ALA'] * 7),
     ...                 np.full(7, 95, dtype=np.float32))
-    >>> block = np.full((7, 7), 30.0, dtype=np.float32); block[0, 0] = 1.0; block[6, 6] = 25.0
+    >>> block = np.full((7, 7), 30.0, dtype=np.float32); block[0, 0] = 13.0; block[6, 6] = 25.0
     >>> pae = ChainPairPAE('A', 'B', block, block.T.copy(),
     ...                    np.zeros((7, 7), dtype=np.float32), np.zeros((7, 7), dtype=np.float32))
     >>> loc = localise_interface(detect_interface(a, b), pae, a.plddt, b.plddt, a.res_ids, b.res_ids)
     >>> text = ' '.join(format_localisation_report(loc, 'A', 'B', lis_result=compute_lis(pae)).split())
-    >>> 'from 1 (A→B) and 1 (B→A) of 49 inter-chain pairs (2.0% and 2.0%)' in text
+    >>> 'LIS is 0 because not one of the 49 inter-chain pairs has PAE below 12' in text
     True
     """
     labels = {loc.chain_x: label_x, loc.chain_y: label_y}
@@ -10146,6 +10189,8 @@ def plot_residue_score_profiles(
             if profile.score <= 0:
                 continue
             patch = np.flatnonzero(profile.values >= profile.score - SCORE_PATCH_TOLERANCE)
+            if patch.size > FLAT_PROFILE_MIN_FRACTION * profile.values.size:
+                continue   # a flat profile: ticks everywhere would mark nothing
             ax.plot(patch, np.full(patch.size, y_tick), linestyle='none', marker='|',
                     markersize=7, markeredgewidth=1.4, color=SCORE_PROFILE_COLOURS[key], zorder=5)
         ax.plot([], [], linestyle='none', marker='|', markersize=7, markeredgewidth=1.4,
