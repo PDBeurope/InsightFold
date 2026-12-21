@@ -414,26 +414,12 @@ def locate(model_ids: Sequence[str], kind: str = "homodimers", workers: int = 16
 # -- building the notebook session from files --------------------------------
 
 def published_metrics(cif_text: str) -> Dict[str, float]:
-    """Read the `_ma_qa_metric_global` values an FTP mmCIF carries, by metric name."""
-    names: Dict[str, str] = {}
-    values: Dict[str, float] = {}
-    for block in cif_text.split("loop_")[1:]:
-        lines = [line for line in block.strip().splitlines() if line.strip()]
-        tags = [line.strip() for line in lines if line.startswith("_")]
-        rows = [line.split() for line in lines if not line.startswith("_") and not line.startswith("#")]
-        if tags and tags[0].startswith("_ma_qa_metric.") and "_ma_qa_metric.name" in tags:
-            i_id, i_name, i_mode = (tags.index("_ma_qa_metric." + t) for t in ("id", "name", "mode"))
-            for row in rows:
-                if len(row) == len(tags) and row[i_mode] == "global":
-                    names[row[i_id]] = row[i_name].strip("'\"")
-        elif tags and tags[0].startswith("_ma_qa_metric_global."):
-            i_metric = tags.index("_ma_qa_metric_global.metric_id")
-            i_value = tags.index("_ma_qa_metric_global.metric_value")
-            for row in rows:
-                if len(row) == len(tags):
-                    with contextlib.suppress(ValueError):
-                        values[row[i_metric]] = float(row[i_value])
-    return {names[k]: v for k, v in values.items() if k in names}
+    """The `_ma_qa_metric_global` values an AFDB mmCIF carries, by metric name.
+
+    Moved into `complex_interface_utils.parse_global_qa_metrics` when the notebook
+    became its second consumer (it prints AFDB's clash counts beside its own).
+    """
+    return _ciu().parse_global_qa_metrics(cif_text)
 
 
 def build_session(model_id: str, cif_path: Path, pae_path: Path, upto: str = "scores"):
@@ -452,7 +438,10 @@ def build_session(model_id: str, cif_path: Path, pae_path: Path, upto: str = "sc
         session = ciu.DimerSession(accession=model_id)
         cif_text = Path(cif_path).read_text()
         pae_raw = json.loads(Path(pae_path).read_text())
-        session.chains = ciu.parse_structure(cif_text)
+        records, col_idx = ciu.parse_mmcif_atoms(cif_text)
+        session.chains = ciu.extract_chain_coords(records, col_idx)
+        session.atoms = ciu.extract_heavy_atoms(records, col_idx)
+        session.published_qa = ciu.parse_global_qa_metrics(cif_text)
         lengths = {chain: coords.n_residues for chain, coords in session.chains.items()}
         session.pae = ciu.parse_pae(pae_raw, fallback_lengths=lengths)
         document = pae_raw[0] if isinstance(pae_raw, list) else pae_raw
@@ -494,7 +483,8 @@ def build_session(model_id: str, cif_path: Path, pae_path: Path, upto: str = "sc
         ciu.report_verdict(session)
         print(ciu.format_diagnostic_report(session.summary))
         print(ciu.format_interface_statistics(session.contacts, session.plddt_stats,
-                                              label_x=session.short_x, label_y=session.short_y))
+                                              label_x=session.short_x, label_y=session.short_y,
+                                              clashes=session.clashes))
         ciu.report_localisation(session)
     return session, text.getvalue()
 
@@ -549,7 +539,33 @@ def _interface_payload(session) -> Dict[str, Any]:
         "interchain_pae_median": _r(np.median(both), 2),
         "interchain_pae_fraction_below_10": _r((both < 10).mean()),
         "interchain_pae_fraction_below_12": _r((both < 12).mean()),
+        "clashes": _clash_payload(session),
     }
+
+
+def _clash_payload(session) -> Optional[Dict[str, Any]]:
+    """Steric clashes, AFDB's definition (`count_clashes`), with AFDB's own values
+    from the mmCIF beside them when it carries them."""
+    clashes = session.clashes
+    if clashes is None:
+        return None
+    published = session.published_qa or {}
+    ciu = _ciu()
+    return {
+        "n_backbone_interchain": clashes.n_backbone_interchain,
+        "n_heavy_atom_interchain": clashes.n_heavy_interchain,
+        "n_backbone": clashes.n_backbone,
+        "n_heavy_atom": clashes.n_heavy,
+        "published_n_backbone": _int_or_none(published.get("N_clash_backbone")),
+        "published_n_heavy_atom": _int_or_none(published.get("N_clash_heavyAtom")),
+        "interchain_residues": [_ranges(clashes.residues_x), _ranges(clashes.residues_y)],
+        "chains_overlap": clashes.n_backbone_interchain > ciu.INTERCHAIN_CLASH_LIMIT,
+        "overlap_limit": ciu.INTERCHAIN_CLASH_LIMIT,
+    }
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return None if value is None else int(round(float(value)))
 
 
 def step_interface(model_id: str, cif: Path, pae: Path, out: Path) -> Dict[str, Any]:
@@ -662,7 +678,10 @@ def _localisation_payload(session) -> Dict[str, Any]:
     else:
         reading = "not_localised"
     driver = loc.driver
+    ciu = _ciu()
     return {
+        "pdockq_inflated_by_overlap": bool(ciu.contacts_inflated_by_overlap(session.scores, session.clashes))
+        if session.scores else None,
         "plddt_cutoff": loc.plddt_cutoff,
         "n_contact_pairs": loc.n_contact_pairs, "n_core_pairs": loc.n_core_pairs,
         "n_low_plddt_pairs": loc.n_low_pairs, "fraction_low_plddt_pairs": _r(loc.fraction_low),
@@ -1070,7 +1089,9 @@ RECORD_COLUMNS = [
     "ipsae_d0res", "pdockq2", "pdockq", "lis", "iptm_d0chn", "ipsae_d0chn", "ipsae_d0dom",
     "n_contact_pairs", "n_interface_res_a", "n_interface_res_b", "interface_plddt_mean",
     "interface_plddt_below_70", "contact_pae_median", "pdockq2_mean_ptm", "pdockq2_x",
-    "interchain_pae_fraction_below_10", "n_green", "max_abs_diff_vs_published",
+    "interchain_pae_fraction_below_10", "n_clash_backbone_interchain", "n_clash_heavy_atom_interchain",
+    "n_clash_backbone", "n_clash_heavy_atom", "published_n_clash_backbone", "published_n_clash_heavy_atom",
+    "chains_overlap", "pdockq_inflated_by_overlap", "n_green", "max_abs_diff_vs_published",
     "fraction_low_plddt_pairs", "pdockq2_core", "localisation_reading", "driver_segment",
     "driver_effect", "driver_mean_plddt", "driver_mean_contact_pae",
     "pdb_id", "native_chains", "dockq", "dockq_class", "fnat", "irmsd", "lrmsd",
@@ -1101,6 +1122,14 @@ def step_collate(directory: Path) -> Dict[str, Any]:
             n_interface_res_b=interface["n_interface_residues"][1],
             **{k: interface[k] for k in ("interface_plddt_mean", "interface_plddt_below_70",
                                          "contact_pae_median", "interchain_pae_fraction_below_10")})
+        clashes = interface.get("clashes")
+        if clashes:
+            record.update(n_clash_backbone_interchain=clashes["n_backbone_interchain"],
+                          n_clash_heavy_atom_interchain=clashes["n_heavy_atom_interchain"],
+                          n_clash_backbone=clashes["n_backbone"], n_clash_heavy_atom=clashes["n_heavy_atom"],
+                          published_n_clash_backbone=clashes["published_n_backbone"],
+                          published_n_clash_heavy_atom=clashes["published_n_heavy_atom"],
+                          chains_overlap=clashes["chains_overlap"])
     if "scores" in ok:
         record.update(ok["scores"]["scores"])
         record.update(pdockq2_mean_ptm=ok["scores"]["ingredients"]["pdockq2_mean_ptm"],
@@ -1116,7 +1145,8 @@ def step_collate(directory: Path) -> Dict[str, Any]:
         loc = ok["diagnose"].get("localisation")
         if loc:
             record.update(fraction_low_plddt_pairs=loc["fraction_low_plddt_pairs"],
-                          pdockq2_core=loc["pdockq2_core"], localisation_reading=loc["reading"])
+                          pdockq2_core=loc["pdockq2_core"], localisation_reading=loc["reading"],
+                          pdockq_inflated_by_overlap=loc.get("pdockq_inflated_by_overlap"))
             if loc["driver"]:
                 d = loc["driver"]
                 record.update(driver_segment=f"{d['chain']}:{d['residues']}", driver_effect=d["effect"],

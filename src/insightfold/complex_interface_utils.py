@@ -267,6 +267,8 @@ __all__ = [
     "plot_interface_localisation",
     "report_localisation",
     "show_localisation",
+    "report_clashes",
+    "contacts_inflated_by_overlap",
     # plotting: style and palette
     "NOTEBOOK_RC_PARAMS",
     "apply_plot_style",
@@ -7692,11 +7694,54 @@ def localise_interface(
     )
 
 
+def contacts_inflated_by_overlap(
+    scores: Mapping[str, float],
+    clashes: "Optional[ClashCounts]",
+) -> bool:
+    """
+    True when pDockQ's contact count is inflated by overlapping chains: pDockQ is
+    green, ipSAE_d0res and LIS are both red, and the chains clash at the backbone
+    more than `INTERCHAIN_CLASH_LIMIT` times.
+
+    Why this combination names a cause. pDockQ is mean interface pLDDT times
+    log10 of the number of CB-CB contacts and reads no PAE, so two chains that pass
+    through each other look like a large interface to it. ipSAE and LIS read only
+    inter-chain PAE, which AlphaFold keeps high when it has no confident relative
+    placement. Across AFDB's homodimers the most extreme cases of this disagreement
+    all carry backbone clashes. The clash count is what turns "the scores disagree"
+    into "the contacts are not an interface". Without clashes the same score
+    pattern has other explanations, and this returns False.
+
+    Args:
+        scores:  Keyed by `THRESHOLDS` names; needs `pdockq`, `ipsae_d0res`, `lis`.
+        clashes: `count_clashes` result, or `None` (then always False).
+
+    Example
+    -------
+    >>> overlap = ClashCounts('A', 'B', 851, 3537, 851, 3533, np.array([1]), np.array([1]))
+    >>> scores = {'pdockq': 0.742, 'ipsae_d0res': 0.0, 'lis': 0.0}
+    >>> contacts_inflated_by_overlap(scores, overlap)
+    True
+    >>> contacts_inflated_by_overlap({**scores, 'lis': 0.3}, overlap)
+    False
+    >>> within_chain = ClashCounts('A', 'B', 388, 851, 0, 0, np.array([]), np.array([]))
+    >>> contacts_inflated_by_overlap(scores, within_chain)
+    False
+    """
+    if clashes is None or clashes.n_backbone_interchain <= INTERCHAIN_CLASH_LIMIT:
+        return False
+    return (traffic_light(scores['pdockq'], 'pdockq')[0] == 'green'
+            and traffic_light(scores['ipsae_d0res'], 'ipsae_d0res')[0] == 'red'
+            and traffic_light(scores['lis'], 'lis')[0] == 'red')
+
+
 def format_localisation_report(
     loc: InterfaceLocalisation,
     label_x: str = "Chain X",
     label_y: str = "Chain Y",
     max_segments: int = 12,
+    clashes: "Optional[ClashCounts]" = None,
+    scores: Optional[Mapping[str, float]] = None,
 ) -> str:
     """
     Section 7.5 as text: the core-versus-rest split, the segments, the driver,
@@ -7705,6 +7750,12 @@ def format_localisation_report(
 
     Segments are listed by their effect on pDockQ2, largest first. Ranges are
     `label_seq_id`, the numbering used everywhere else in this notebook.
+
+    With `clashes`, the contact counts are followed by the inter-chain clash
+    count, and the reading opens with what overlapping chains do to the contact
+    count. With `scores` as well, the pattern `contacts_inflated_by_overlap`
+    tests (pDockQ green, ipSAE and LIS red, chains overlapping) is named as the
+    reason pDockQ disagrees with the others.
     """
     labels = {loc.chain_x: label_x, loc.chain_y: label_y}
     lines = ["INTERFACE LOCALISATION: which residues drive the scores", "─" * 65]
@@ -7718,6 +7769,12 @@ def format_localisation_report(
                  f"{loc.n_core_pairs} ({loc.n_core_pairs / n:.0%})")
     lines.append(f"  involving a low-confidence residue:            "
                  f"{loc.n_low_pairs} ({loc.fraction_low:.0%})")
+    overlapping = clashes is not None and clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT
+    if clashes is not None:
+        lines.append(f"Clashes between the chains: {clashes.n_backbone_interchain} backbone and "
+                     f"{clashes.n_heavy_interchain} heavy-atom pairs "
+                     f"({len(clashes.residues_x)} and {len(clashes.residues_y)} residues)"
+                     + (": the chains overlap" if overlapping else ""))
     lines.append("")
     best, core = loc.pdockq2.winning_direction, loc.pdockq2_core.winning_direction
     lines.append(f"{'':22s}{'all contacts':>14s}{'confident core':>16s}")
@@ -7773,6 +7830,19 @@ def format_localisation_report(
     lines.append("")
 
     lines.append("Reading:")
+    if scores is not None and contacts_inflated_by_overlap(scores, clashes):
+        lines.append(
+            f"  pDockQ is green ({scores['pdockq']:.2f}) while ipSAE ({scores['ipsae_d0res']:.2f}) and "
+            f"LIS ({scores['lis']:.2f}) are red, and the chains clash at "
+            f"{clashes.n_backbone_interchain} backbone atom pairs. The contact count pDockQ is built "
+            "on is inflated by overlapping chains: pDockQ counts CB-CB pairs within the contact "
+            "cutoff and reads no PAE, so two chains passing through each other "
+            "look like a large interface. pDockQ says nothing about this model's interface.")
+    elif overlapping:
+        lines.append(
+            f"  The chains clash at {clashes.n_backbone_interchain} backbone atom pairs, so part of the "
+            "contact count is overlapping atoms rather than an interface. pDockQ, which reads only "
+            "contacts and pLDDT, is the score this affects most.")
     cutoff = AFDB_PDOCKQ2_MIN
     uncertain = ("The model places these residues near the partner without confidence; whether "
                  "they belong at the interface, elsewhere, or nowhere fixed is not something these "
@@ -12546,6 +12616,7 @@ def format_interface_statistics(
     label_x: "Optional[str | ChainLabel]" = None,
     label_y: "Optional[str | ChainLabel]" = None,
     rule_width: int = 65,
+    clashes: "Optional[ClashCounts]" = None,
 ) -> str:
     """
     The physical facts about the interface, under the diagnostic prose.
@@ -12559,13 +12630,15 @@ def format_interface_statistics(
         label_x:    Display name for `chain_x`.
         label_y:    Display name for `chain_y`.
         rule_width: Width of the closing rule.
+        clashes:    `count_clashes` result. When given, two lines report the
+                    inter-chain clashes and AFDB's whole-model counts.
 
     Returns:
-        Six lines and the closing rule.
+        Six lines (eight with `clashes`) and the closing rule.
     """
     name_x = _chain_label(contacts.chain_x, label_x)
     name_y = _chain_label(contacts.chain_y, label_y)
-    return '\n'.join([
+    lines = [
         'Interface statistics:',
         f'  Contact pairs     : {contacts.n_contact_pairs}',
         f'  Interface res, {name_x}: {contacts.n_interface_residues_x}',
@@ -12573,8 +12646,17 @@ def format_interface_statistics(
         f'  Mean pLDDT (if)   : {plddt.mean_interface:.1f}',
         f'  Low pLDDT (<{plddt.low_cutoff:.0f}) if: {plddt.n_low_interface} / '
         f'{plddt.n_interface}',
-        '=' * rule_width,
-    ])
+    ]
+    if clashes is not None:
+        overlap = '  (chains overlap)' if clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT else ''
+        lines += [
+            f'  Clashes between chains: {clashes.n_backbone_interchain} backbone, '
+            f'{clashes.n_heavy_interchain} heavy-atom{overlap}',
+            f'  Clashes, whole model  : {clashes.n_backbone} backbone, {clashes.n_heavy} heavy-atom '
+            f'(AFDB N_clash_backbone, N_clash_heavyAtom)',
+        ]
+    lines.append('=' * rule_width)
+    return '\n'.join(lines)
 
 
 def format_references() -> str:
@@ -12660,6 +12742,9 @@ class DimerSession:
     scores: Dict[str, float] = field(default_factory=dict)
     summary: Any = None
     localisation: Any = None
+    atoms: Any = None
+    published_qa: Dict[str, float] = field(default_factory=dict)
+    clashes: Any = None
 
     @property
     def nx(self) -> int:
@@ -12715,7 +12800,12 @@ def load_dimer(accession: str, uploads=None, online: bool = True) -> DimerSessio
 
     cif_text, pae_raw, plddt_raw = load_documents(session.prediction, uploads,
                                                  accession=accession)
-    session.chains = parse_structure(cif_text)
+    # One tokenisation, two readings: the CB/CA residues every score uses, and every
+    # heavy atom for the clash count. The second reading cannot change the first.
+    records, col_idx = parse_mmcif_atoms(cif_text)
+    session.chains = extract_chain_coords(records, col_idx)
+    session.atoms = extract_heavy_atoms(records, col_idx)
+    session.published_qa = parse_global_qa_metrics(cif_text)
     print(format_chain_lengths(session.chains))
 
     lengths = {cid: chain.n_residues for cid, chain in session.chains.items()}
@@ -12774,6 +12864,27 @@ def report_interface(session: DimerSession, dist_cutoff: float = DIST_CUTOFF) ->
                                   label_x=session.short_x, label_y=session.short_y,
                                   res_ids_x=session.chains[session.chain_x].res_ids,
                                   res_ids_y=session.chains[session.chain_y].res_ids))
+    report_clashes(session)
+
+
+def report_clashes(session: DimerSession) -> None:
+    """Steric clashes, beside the contacts they can inflate.
+
+    AFDB's own `N_clash_backbone` / `N_clash_heavyAtom` are whole-model counts and
+    mostly within one chain, so the inter-chain part is printed first: that part
+    says whether the chains overlap, which is what makes pDockQ's contact count
+    unreliable. AFDB's published values are printed beside the computed ones when
+    the mmCIF carries them, so a reader can see the definition agree. Needs the
+    heavy-atom parse `load_dimer` stores; a session built without it gets no table.
+    """
+    if session.atoms is None:
+        return
+    session.clashes = count_clashes(session.atoms, session.chain_x, session.chain_y)
+    print()
+    print(format_clash_report(session.clashes, label_x=session.short_x, label_y=session.short_y,
+                              published=session.published_qa,
+                              res_ids_x=session.chains[session.chain_x].res_ids,
+                              res_ids_y=session.chains[session.chain_y].res_ids))
 
 
 def show_interface_contact_map(session: DimerSession) -> None:
@@ -12988,7 +13099,8 @@ def report_diagnostics(session: DimerSession) -> None:
     above it."""
     print(format_diagnostic_report(session.summary))
     print(format_interface_statistics(session.contacts, session.plddt_stats,
-                                      label_x=session.short_x, label_y=session.short_y))
+                                      label_x=session.short_x, label_y=session.short_y,
+                                      clashes=session.clashes))
     print(format_references())
 
 
@@ -12996,12 +13108,14 @@ def report_localisation(session: DimerSession) -> None:
     """7.5. Which residues drive the scores. Reads the contacts, PAE pair and pLDDT
     every earlier section used, and recomputes pDockQ and pDockQ2 only on subsets of
     those contacts with the same validated functions, so nothing here can disagree
-    with Section 4."""
+    with Section 4. The clash count from Section 2 and the scores from Section 4 are
+    read back, so the overlap reading cannot disagree with either."""
     session.localisation = loc = localise_interface(
         session.contacts, session.pair, session.plddt_x, session.plddt_y,
         session.chains[session.chain_x].res_ids, session.chains[session.chain_y].res_ids,
     )
-    print(format_localisation_report(loc, label_x=session.short_x, label_y=session.short_y))
+    print(format_localisation_report(loc, label_x=session.short_x, label_y=session.short_y,
+                                     clashes=session.clashes, scores=session.scores or None))
 
 
 def show_localisation(session: DimerSession) -> None:
