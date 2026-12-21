@@ -486,7 +486,7 @@ AFDB API check on 2026-09-08:
 Why this is useful:
 
 - **The ipTM length-dilution case.** 1149 residues total gives `d0_chn` its largest value in the set, and `ipTM_d0chn` — which averages over every partner residue with no PAE cutoff — falls to 0.5769 (amber) while `ipSAE_d0res`, which uses only pairs under 10 Å, reads 0.7119 (green). This is the clearest demonstration in the fixture set of why the notebook reports both.
-- **The only fixture with non-zero backbone clashes** (9, against AFDB's release limit of ≤10). It is therefore the fixture to use when the joint AFDB criterion's clash term is wired up.
+- **Non-zero clashes: 9 backbone, 62 heavy-atom** (whole model, AFDB's `N_clash_*`), of which 1 backbone and 18 heavy-atom are between the chains; `count_clashes` reproduces all four. Corrected 2026-12-21: this bullet used to call it "the only fixture with non-zero backbone clashes, against AFDB's release limit of ≤10". FX-001 has one backbone clash too, and ≤10 is not AFDB's release rule (it was dropped after an earlier manuscript version; `threshold-reference.md` §9, `clash-reference.md`).
 - Largest and slowest of the set (501 contact pairs, 1149 × 1149 PAE), so it is the runtime canary for the <60 s Colab budget.
 
 Notebook-local evidence, 2026-09-08:

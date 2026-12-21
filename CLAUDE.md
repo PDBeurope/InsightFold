@@ -19,6 +19,7 @@ before writing a formula or a threshold; do not transcribe them back into this f
 | `specs/homodimer_diagnostic/rework-plan.md` | Locked decisions D1–D10, task history, every measured finding |
 | `specs/homodimer_diagnostic/validation-report.md` | The 2026-09-08 end-to-end validation, 231 numerical comparisons |
 | `specs/homodimer_diagnostic/fixture-manifest.md` | FX-001 … FX-010, what each one is for |
+| `specs/homodimer_diagnostic/clash-reference.md` | The clash definition behind AFDB's `N_clash_backbone` / `N_clash_heavyAtom` (published nowhere; recovered and validated against 44 published values) |
 | `src/insightfold/complex_interface_utils.py` | The executable transcription of all of the above |
 
 `threshold-reference.md` is transcribed *into* the module. Edit the document first and
@@ -76,6 +77,7 @@ One flat module (D1), named by **domain** rather than by notebook (D8), living i
 | Structure parsing | `parse_mmcif_atoms`, `extract_chain_coords`, `parse_structure`, `ChainCoords` |
 | PAE / pLDDT parsing | `parse_pae`, `parse_plddt`, `PAEMatrix`, `PLDDTScores`, `ChainPairPAE`, `verify_chain_identity` / `verify_document_agreement` / `verify_chain_lengths`, chain labelling (R021) |
 | Interface detection | `detect_interface`, `InterfaceContacts` |
+| Steric clashes | `extract_heavy_atoms`, `ChainAtoms`, `count_clashes`, `ClashCounts`, `parse_global_qa_metrics`, `format_clash_report` |
 | Scoring primitives | `d0_scalar`, `d0_array`, `ptm_func` |
 | Score functions | `compute_iptm_d0chn`, `compute_ipsae`, `compute_pdockq`, `compute_pdockq2`, `compute_lis`, directional transparency (R008) |
 | Thresholds | `THRESHOLDS`, `Threshold`, `traffic_light`, `afdb_high_confidence`, `summarise_scores` |
@@ -443,7 +445,12 @@ Column-key convention, chosen once in the module: the `_atom_site.` prefix is **
 keys are **lower-cased**, because mmCIF tags are case-insensitive by specification and AFDB
 files mix cases within one loop (`group_PDB`, `Cartn_x`, `label_seq_id`).
 
-Filtering: `group_PDB == 'ATOM'` only; `label_atom_id in ('CA','CB')` only; skip `label_seq_id`
+**Two readings of one tokenisation.** `extract_chain_coords` keeps one CB (CA for GLY) per residue
+and feeds the interface and every score. `extract_heavy_atoms` keeps every heavy atom and feeds
+only the clash count. They are separate on purpose so the clash parse can never move a score;
+do not merge them.
+
+Filtering (`extract_chain_coords`): `group_PDB == 'ATOM'` only; `label_atom_id in ('CA','CB')` only; skip `label_seq_id`
 of `'.'` or `'?'`; keep only model `'1'` when `pdbx_PDB_model_num` is present. **A blank line
 inside the loop is not a terminator** — the loop ends at the next data name, `loop_`, or `#`.
 
