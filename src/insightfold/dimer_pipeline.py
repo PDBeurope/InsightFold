@@ -544,8 +544,9 @@ def _interface_payload(session) -> Dict[str, Any]:
 
 
 def _clash_payload(session) -> Optional[Dict[str, Any]]:
-    """Steric clashes, AFDB's definition (`count_clashes`), with AFDB's own values
-    from the mmCIF beside them when it carries them."""
+    """Steric clashes (`count_clashes`): AFDB's whole-model counts under the AFDB
+    Integration Kit's rules, AFDB's own values from the mmCIF beside them when it
+    carries them, and this project's between-chain counts."""
     clashes = session.clashes
     if clashes is None:
         return None
@@ -556,6 +557,8 @@ def _clash_payload(session) -> Optional[Dict[str, Any]]:
         "n_heavy_atom_interchain": clashes.n_heavy_interchain,
         "n_backbone": clashes.n_backbone,
         "n_heavy_atom": clashes.n_heavy,
+        "n_backbone_intrachain": clashes.n_backbone_intrachain,
+        "n_heavy_atom_intrachain": clashes.n_heavy_intrachain,
         "published_n_backbone": _int_or_none(published.get("N_clash_backbone")),
         "published_n_heavy_atom": _int_or_none(published.get("N_clash_heavyAtom")),
         "interchain_residues": [_ranges(clashes.residues_x), _ranges(clashes.residues_y)],
