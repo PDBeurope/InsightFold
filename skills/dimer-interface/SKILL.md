@@ -28,7 +28,7 @@ python scripts/dimerdx.py interface <dir>
 - Zero contacts is a valid result, not an error: pDockQ and pDockQ2 are then 0 by definition.
 - The contact definition differs from DockQ's (any heavy atom within 5 A), so counts here and `native_contacts` in `dimer-accuracy` are not comparable. The same goes for clashes: `clashes` in `accuracy.json` is DockQ's own count, a different definition.
 - **AFDB's clash counts are mostly within one chain.** On released dimers with hundreds of backbone clashes, nearly all are within a chain and say nothing about the interface. Quote `n_backbone_interchain` when the question is whether the chains overlap; quote `n_backbone` only when comparing with AFDB.
-- AFDB states no definition for its clash counts. The one used here was recovered from the published values and reproduces 43 of 44 of them exactly on 22 dimers (`specs/homodimer_diagnostic/clash-reference.md`). A difference of 1 from `published_*` is coordinate rounding, not a bug.
+- AFDB states no definition for its clash counts. The one used here was recovered from the published values and reproduces 45 of 46 of them exactly on 23 dimers (`specs/homodimer_diagnostic/clash-reference.md`). A difference of 1 from `published_*` is coordinate rounding, not a bug.
 - `overlap_limit` (10) is this project's own line, not an AFDB threshold. AFDB does **not** filter releases on clashes: tens of thousands of released dimers have more than 10.
 
 ## Running it

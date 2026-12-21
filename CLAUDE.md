@@ -19,7 +19,7 @@ before writing a formula or a threshold; do not transcribe them back into this f
 | `specs/homodimer_diagnostic/rework-plan.md` | Locked decisions D1–D10, task history, every measured finding |
 | `specs/homodimer_diagnostic/validation-report.md` | The 2026-09-08 end-to-end validation, 231 numerical comparisons |
 | `specs/homodimer_diagnostic/fixture-manifest.md` | FX-001 … FX-010, what each one is for |
-| `specs/homodimer_diagnostic/clash-reference.md` | The clash definition behind AFDB's `N_clash_backbone` / `N_clash_heavyAtom` (published nowhere; recovered and validated against 44 published values) |
+| `specs/homodimer_diagnostic/clash-reference.md` | The clash definition behind AFDB's `N_clash_backbone` / `N_clash_heavyAtom` (published nowhere; recovered and validated against 46 published values) |
 | `src/insightfold/complex_interface_utils.py` | The executable transcription of all of the above |
 
 `threshold-reference.md` is transcribed *into* the module. Edit the document first and

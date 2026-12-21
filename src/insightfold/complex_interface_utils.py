@@ -3687,7 +3687,7 @@ def detect_interface(
 # source states how they are defined: the FTP README says only "Number of
 # backbone atom clashes in the complex", and the preprint names the tool
 # (`torch_cluster.radius_graph`) but no cutoff. The definition transcribed here
-# was recovered empirically and reproduces 38 of 39 published values exactly;
+# was recovered empirically and reproduces 45 of 46 published values exactly;
 # the evidence, the validation table and what remains unresolved are in
 # `specs/homodimer_diagnostic/clash-reference.md`. Edit that document first.
 #
@@ -3959,7 +3959,7 @@ def count_clashes(
 
     The definition is recovered, not published: see
     `specs/homodimer_diagnostic/clash-reference.md` for the evidence and a
-    validation against 39 published values (38 exact, one off by one heavy-atom
+    validation against 46 published values on 23 dimers (45 exact, one off by one heavy-atom
     clash from coordinate rounding).
 
     Args:

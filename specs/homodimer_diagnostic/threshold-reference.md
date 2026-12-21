@@ -642,12 +642,13 @@ and the fixture manifest were wrong to call it "AFDB's release limit".
 released dimers almost all clashes are within one chain: of 10 released dimers with 39 to 425
 backbone clashes, 9 have no inter-chain backbone clash and the tenth has 5. A within-chain clash
 says nothing about the interface. The pDockQ failure is chains occupying the same space, which
-only the inter-chain part measures; on `AF-0000000065809625` (pDockQ 0.742, ipSAE and LIS 0) all
-851 backbone clashes are between the chains.
+only the inter-chain part measures. The four unreleased models validated in `clash-reference.md`
+have 77 to 851 backbone clashes between the chains; on `AF-0000000065809625` (pDockQ 0.742, ipSAE
+and LIS 0) all 851 of its backbone clashes are.
 
-**Why it is a judgement call.** No publication sets a limit on inter-chain clashes. 10 separates
-the two groups above by more than an order of magnitude in both directions, but that is
-20 models, not a calibration. Present it as this notebook's own line.
+**Why it is a judgement call.** No publication sets a limit on inter-chain clashes. 10 sits
+between the two groups above (at most 5 against at least 77), but that is 14 models, not a
+calibration. Present it as this notebook's own line.
 
 **What the flag means.** Above 10, the report says the chains overlap and that pDockQ counts
 those contacts. When in addition pDockQ is green while ipSAE_d0res and LIS are red, Section 7.5

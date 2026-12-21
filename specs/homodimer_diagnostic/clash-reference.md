@@ -111,9 +111,13 @@ were fetched with `python -m insightfold.dimer_pipeline fetch <id> <dir> --tar <
 | AF-0000000212295307 | held out | homo | 45 | 45 | 175 | 175 | 0 | 10 |
 | AF-0000000065760001 | FTP, held out | homo | 97 | 97 | 561 | 561 | 88 | 402 |
 | AF-0000000065760035 | FTP, held out | homo | 295 | 295 | 1457 | 1457 | 103 | 369 |
+| AF-0000000065760002 | FTP, held out | homo | 77 | 77 | 190 | 190 | 77 | 162 |
 | AF-0000000065809625 | FTP | homo | 851 | 851 | 3537 | 3537 | 851 | 3533 |
 
-**43 of 44 published values reproduced exactly; the 44th is off by one.** Backbone: 22 of 22.
+**45 of 46 published values reproduced exactly; the 46th is off by one.** Backbone: 23 of 23.
+
+A fourth FTP model, `AF-0000000065760006` (published 0 / 34), could not be fetched: the FTP host
+refused the connection on two attempts. It is not in the table.
 
 - **The disulfide exclusion** was added after the held-out run: without it,
   `AF-0000000066638351` and `AF-0000000211047168` count 853 and 761, each SG–SG pair at disulfide
