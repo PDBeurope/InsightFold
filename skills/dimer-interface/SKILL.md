@@ -18,7 +18,8 @@ python scripts/dimerdx.py interface <dir>
 - `interchain_pae_fraction_below_10 / 12`: how much of the whole inter-chain PAE block is confident. These are the inputs ipSAE (10 A) and LIS (12 A) see.
 - `clashes`: steric clashes, atom pairs closer than 0.6 x the sum of their van der Waals radii (about 2 A for two carbons).
   - `n_backbone_interchain`, `n_heavy_atom_interchain`: clashes **between the two chains**. This is the part that says the chains overlap.
-  - `n_backbone`, `n_heavy_atom`: whole-model counts, the same quantity as AFDB's `N_clash_backbone` / `N_clash_heavyAtom`.
+  - `n_backbone`, `n_heavy_atom`: whole-model counts under AFDB's own rules, the same quantity as `N_clash_backbone` / `N_clash_heavyAtom`.
+  - `n_backbone_intrachain`, `n_heavy_atom_intrachain`: of those, the pairs within one chain.
   - `published_n_backbone`, `published_n_heavy_atom`: AFDB's own values from the mmCIF, or `null` when the file carries none.
   - `interchain_residues`: residue ranges per chain with an atom in a between-chain clash.
   - `chains_overlap`: `n_backbone_interchain > overlap_limit` (10).
@@ -28,7 +29,8 @@ python scripts/dimerdx.py interface <dir>
 - Zero contacts is a valid result, not an error: pDockQ and pDockQ2 are then 0 by definition.
 - The contact definition differs from DockQ's (any heavy atom within 5 A), so counts here and `native_contacts` in `dimer-accuracy` are not comparable. The same goes for clashes: `clashes` in `accuracy.json` is DockQ's own count, a different definition.
 - **AFDB's clash counts are mostly within one chain.** On released dimers with hundreds of backbone clashes, nearly all are within a chain and say nothing about the interface. Quote `n_backbone_interchain` when the question is whether the chains overlap; quote `n_backbone` only when comparing with AFDB.
-- AFDB states no definition for its clash counts. The one used here was recovered from the published values and reproduces 45 of 46 of them exactly on 23 dimers (`specs/homodimer_diagnostic/clash-reference.md`). A difference of 1 from `published_*` is coordinate rounding, not a bug.
+- The whole-model counts follow the AFDB Integration Kit (PDBeurope/AFDB-Integration-Kit, commit 03549af), the code AFDB ran, and reproduce all 46 published values checked on 23 dimers (`specs/homodimer_diagnostic/clash-reference.md`). The toolkit keeps at most 128 neighbours per atom in its search, so on a very densely packed model `published_*` could in principle be lower than ours; no validation model showed it.
+- The between-chain counts are **this project's definition, not AFDB's**: every between-chain pair that passes the distance rule, with no sequence-separation filter. AFDB's rules leave out the few pairs where one chain ends and the next begins; ours keep them.
 - `overlap_limit` (10) is this project's own line, not an AFDB threshold. AFDB does **not** filter releases on clashes: tens of thousands of released dimers have more than 10.
 
 ## Running it

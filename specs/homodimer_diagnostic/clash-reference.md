@@ -1,146 +1,181 @@
 # Steric clash reference: `N_clash_backbone` and `N_clash_heavyAtom`
 
 **Owns:** the definition of the two clash counts AlphaFold DB publishes for every predicted
-dimer, the evidence for that definition, and its validation. `complex_interface_utils.py`
-(section "Steric clashes") is the executable transcription. The *threshold* used to call
-inter-chain clashes "high" lives in `threshold-reference.md` §9, not here.
+dimer, where it comes from, and its validation; and the definition of this project's own
+between-chain clash count. `complex_interface_utils.py` (section "Steric clashes") is the
+executable transcription. The *threshold* used to call between-chain clashes "high" lives in
+`threshold-reference.md` §9, not here.
 
 Measured 2026-12-21.
 
 ---
 
-## 1. Where AFDB publishes the counts
+## 1. Ground truth: the AFDB Integration Kit
 
-| Place | Field names |
-|---|---|
-| AFDB mmCIF, API and FTP alike | `_ma_qa_metric` ids named `N_clash_backbone`, `N_clash_heavyAtom`, values in `_ma_qa_metric_global` |
-| Search API (`/api/search`) | `complexPredictionAccuracy_N_clash_backbone`, `complexPredictionAccuracy_N_clash_heavyAtom` |
-| FTP metadata CSVs (`collaborations/nvda/*_metadata.csv`) | `N_clash_backbone`, `N_clash_heavyAtom` |
+**`PDBeurope/AFDB-Integration-Kit`, commit `03549af`** (public), is the code AFDB's production
+pipeline ran to compute both counts. It is the authority, as `ipsae.py` v4 is for the scores.
+The clash kernel carries its own licence header: **Copyright 2026 Maciej Majewski, Apache
+License 2.0** (`SPDX-License-Identifier: Apache-2.0`). The repository's top-level `LICENSE` is
+CC0 1.0; the per-file Apache-2.0 header is the one that applies to the kernel, and the module
+keeps that attribution. The module is a NumPy transcription of the logic, not a copy of the
+code.
 
-## 2. What AFDB states about them, verbatim, and what it leaves out
+The production path, every file at `03549af`:
 
-- **FTP `README.txt`:** "Number of backbone atom clashes in the complex." / "Number of
-  heavy-atom clashes in the complex."
-- **Preprint (bioRxiv 10.64898/2026.03.27.714458v2, p. 3 and Methods; the Research Square
-  version rs-9890026 v1 has identical wording):** "the number of backbone (clash_backbone) and
-  heavy atom (clash_heavy-atom) clashes", and "Backbone and heavy-atom clash counts ... were
-  identified via GPU-accelerated scripts that pack batches of up to 512 structures into
-  GPU-resident tensors and dispatch atomic distance kernels with `torch_cluster.radius_graph`."
-- **mmCIF:** `_ma_qa_metric` carries no description field. The two ids are attributed to
-  software group 1 (ColabFold / MMseqs2 / AlphaFold-Multimer), which reads as a default, not a
-  statement of provenance.
+| Step | File and lines | What it fixes |
+|---|---|---|
+| settings | `scripts/production_pipeline.py:395` | `clash_cutoff = 0.4`. Stage 13 (`:1930-1942`) passes only `clash_cutoff`, `interface_cutoff`, batch size, workers, device and `analyses`, so `min_seq_sep = 3`, `max_num_neighbors = 128`, `exclude_disulfides = True` are the defaults of `analyze_pdb_files_pipelined` (`gpu/analyze.py:683-693`) |
+| input | `production_pipeline.py:1908` | the staged **PDB** files (`*-model_v1.pdb`), not the mmCIF; PDB format, like the mmCIF, stores 3 decimals |
+| parse | `gpu/parse.py:101-217` `_parse_atomarray` | canonical residues and aliases only; altloc blank, `.` or `A`; hydrogens dropped; residues in file order, a new one at each change of chain, residue number or insertion code; an atom is kept only if its name has a slot |
+| slots | `gpu/protein.py:27-57` | `AA_ORDER_HEAVY` (14 slots, backbone at 0-3) and `AA_ALIASES` |
+| radii | `gpu/batch.py:64-161` `create_batch` | 1.70 everywhere, N 1.55 at slot 0, O 1.52 at slot 3, side-chain N, O, S from `_SIDECHAIN_HETEROATOMS` |
+| calls | `gpu/analyze.py:236-307` `analyze_batch` | the kernel twice: `selection="backbone"` with `exclude_disulfides=False`; `selection="heavy"` with `exclude_disulfides=True` |
+| kernel | `gpu/clashes.py:480-612` `compute_clashes_from_batch` | the rules below |
 
-**No source states a distance cutoff, which atoms count as backbone, or whether pairs within a
-chain count.** The production clash script is not public. The definition below was therefore
-recovered empirically, as the task that introduced it asked.
+Two other functions in `clashes.py`, `count_clashes` and `_compute_clashes_batch`
+(`:120-333`), implement the same rules with a 6.8 Å search radius and radii assigned from the
+atom name's first character. **Production does not call them.**
 
-## 3. The definition that reproduces the published counts
+## 2. The definition, from the code
 
-An **atom pair** is a clash when
+An **atom pair** clashes when
 
 ```
-distance < 0.6 * (r_vdw(a) + r_vdw(b))
+distance < (vdw_i + vdw_j) * (1.0 - clash_cutoff)        clash_cutoff = 0.4
 ```
 
-with Bondi (1964) van der Waals radii **C 1.70, N 1.55, O 1.52, S 1.80 Å**, over
+strictly (`clashes.py:586, 592`). With the radii **C 1.70, N 1.55, O 1.52, S 1.80 Å** that is
+1.82 Å for O–O up to 2.16 Å for S–S; C–C is 2.04 Å. Further:
 
-- every pair of heavy atoms (`group_PDB == ATOM`, hydrogens excluded, model 1) in the model,
-- that are in **different chains**, or in the **same chain at least 3 residues apart**
-  (`|Δ label_seq_id| >= 3`),
-- **except CYS SG to CYS SG**, so a disulfide (about 2.05 Å, under the 2.16 Å threshold) is not
-  a clash.
+- **Atoms.** Only atoms with a slot in `AA_ORDER_HEAVY` for their residue: the 4 backbone atoms
+  and the residue's side-chain heavy atoms. **OXT has no slot and never takes part.** Aliased
+  residues (MSE, SEC, ...) keep only their canonical residue's atoms, so a selenium is dropped.
+- **Radii.** By slot (`batch.py`). For all 20 residues this gives every atom exactly the radius
+  of its name's first character, which is how the module writes it.
+- **Backbone** is slots 0-3: N, CA, C, O.
+- **Sequence separation.** The residue index is the residue's position in file order,
+  **running straight through both chains, chain A then chain B** (`parse.py:169-177`,
+  `clashes.py:530`), and a pair needs `|i - j| >= 3` (`clashes.py:589-591`). So the handful of
+  between-chain pairs where the last residues of chain A meet the first residues of chain B
+  are excluded, as within-chain neighbours are.
+- **Sulfur.** Heavy-atom count only: a pair of atoms whose radius is exactly 1.80, i.e. CYS SG
+  and MET SD in any combination, within 2.5 Å inclusive, is not counted
+  (`clashes.py:598-602`, `DISULFIDE_MAX = 2.5`). The S–S clash threshold is 2.16 Å, so **no
+  S–S pair can ever count as a clash**, whatever the residues. The backbone count has no such
+  step (`analyze.py:279`) and contains no sulfur anyway.
+- **Each pair once.** The radius graph returns both directions of every edge; the kernel keeps
+  the one whose first residue index is lower (`clashes.py:590`).
 
-Each unordered pair counts once. `N_clash_backbone` restricts both atoms to `N`, `CA`, `C`,
-`O`; `N_clash_heavyAtom` uses every heavy atom. The thresholds this produces are 1.82 Å (O–O)
-to 2.16 Å (S–S); C–C is 2.04 Å.
+### 2.1 Questions the earlier version left open, answered from the code
 
-**Both counts are whole-model counts. They are not inter-chain counts.** On the released
-dimers below, most clashes are within one chain. The module reports the inter-chain part
-separately because that, not the total, is what says two chains overlap.
+| Question | Answer | Where |
+|---|---|---|
+| `<` or `<=`? | strict `<` for the clash; `<=` for the 2.5 Å sulfur exclusion | `clashes.py:592, 601` |
+| Which sulfur pairs are excluded? | every S–S pair (SG–SG, SG–SD, SD–SD) within 2.5 Å, identified by radius, not only bonded cysteines | `clashes.py:598-602` |
+| Elements other than C, N, O, S? | radius 1.70 (`default`); but no such atom survives the slot filter | `batch.py:64-70`, `protein.py` |
+| Within-chain pairs? | counted; both counts are whole-model | `clashes.py:589-594` |
+| Between-chain pairs near the junction? | excluded when fewer than 3 positions apart on the running index | `clashes.py:589-591` |
 
-### How it was found, and why it is not a tuned fit
+### 2.2 Not transcribed: the 128-neighbour cap
 
-1. Inter-chain-only counting fails outright. `AF-0000000210839694` publishes 8 backbone
-   clashes and has no inter-chain backbone pair within 4 Å; `AF-0000000066252634` publishes 88
-   heavy-atom clashes, all of which turn out to be intra-chain.
-2. A grid search over atom sets (N/CA/C/O, N/CA/C, plus CB, CA only, all heavy), intra-chain
-   exclusions (none, `|Δ| >= 1..4`, peptide bond, disulfide), counting units (atom pairs,
-   atoms, residue pairs, residues) and thresholds (uniform 1.0–3.2 Å; `r_a + r_b - t`;
-   `s * (r_a + r_b)`) was run on 9 released dimers, 18 published values.
-3. Exactly one rule matched all 18: `s = 0.6`, `|Δ| >= 3`, atom pairs. Its neighbours fail:
-   `s = 0.595` misses 4 of the 18 and `s = 0.605` misses 7, and the best uniform cutoff
-   (1.86 Å) matches only 8 of 9 backbone and at most 3 of 9 heavy-atom values. A uniform
-   backbone cutoff would also need two O–N pairs at 1.851 Å (`AF-0000000210839694`) and
-   1.852 Å (`AF-0000000204760449`) to fall on opposite sides of it, 0.001 Å apart.
-4. The rule was then applied **unchanged** to held-out dimers it had not seen (§4). The
-   disulfide exclusion was the one addition, and it was forced by the data: two held-out
-   models contain SG–SG pairs at disulfide distance that AFDB does not count.
+The kernel finds candidate pairs with `radius_graph(coords, r=7.2, max_num_neighbors=128)`
+(`clashes.py:555-563`; `r = 2 * 1.80 * 2`). Where an atom has more than 128 other atoms within
+7.2 Å, some of its edges are not returned, and because each pair survives through only one of
+its two directions, a lost direction can mean a lost clash. **AFDB's published counts can
+therefore undercount densely packed models, chains passing through each other above all.** The
+module counts every pair and does not emulate the cap.
 
-`0.6 * (sum of vdW radii)` with a 3-residue exclusion is a conventional clash rule in its own
-right, not a curve fitted to these numbers; the constants were chosen from a grid, not
-interpolated.
+How much this matters depends on which neighbours the radius search keeps, which the kit leaves
+to `torch_cluster`. The kit's own fallback, `_radius_graph_pytorch` (`clashes.py:46-90`), keeps
+the **nearest** 128; with that, a clash partner (at most 2.16 Å away) is only lost if more than
+128 atoms sit closer still, which cannot happen. §4 measures it.
+
+## 3. This project's between-chain count (ours, not AFDB's)
+
+AFDB's counts are whole-model, and on released dimers almost all of their clashes are within one
+chain, so they cannot say whether two chains overlap. `ClashCounts.n_backbone_interchain` and
+`n_heavy_interchain` are therefore **this project's own definition**: every pair of atoms in
+different chains that passes the distance rule (and, for heavy atoms, the sulfur exclusion),
+**with no sequence-separation filter**. It uses the same atoms and radii as AFDB's counts. It
+differs from "AFDB's count restricted to between-chain pairs" only at the chain junction, which
+`ClashCounts.n_*_junction` reports; that was 0 on every validation model. The notebook labels it
+as its own.
 
 ## 4. Validation
 
-Computed with `count_clashes()` from the module, not with the exploration script. Published
-values are AFDB's own, read from each mmCIF's `_ma_qa_metric_global`; for released dimers they
-equal the search API's `complexPredictionAccuracy_N_clash_*`. "fit" rows chose the rule;
-"held out" rows were run after it was fixed; "FTP" rows are below AFDB's release thresholds and
-were fetched with `python -m insightfold.dimer_pipeline fetch <id> <dir> --tar <tar>`.
+Computed with `count_clashes()` from the module. Published values are AFDB's own, read from each
+mmCIF's `_ma_qa_metric_global`; for released dimers they equal the search API's
+`complexPredictionAccuracy_N_clash_*`. "FTP" rows are below AFDB's release thresholds and were
+fetched with `python -m insightfold.dimer_pipeline fetch <id> <dir> --tar <tar>`. The density
+columns count, for the heavy-atom selection, atoms with more than 128 neighbours within 6.8 Å
+and within 7.2 Å (the radius production uses), and the AFDB clash pairs that touch such an atom,
+the only pairs the cap could remove. **For the backbone selection no atom in any model has more
+than 128 neighbours (maximum 124)**, so those columns are omitted.
 
-| Model | Set | Kind | Published bb | Computed bb | Published heavy | Computed heavy | Inter-chain bb | Inter-chain heavy |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| AF-0000000065772787 | fit | homo | 4 | 4 | 20 | 20 | 0 | 0 |
-| AF-0000000065889468 (FX-001) | fit | homo | 1 | 1 | 1 | 1 | 1 | 1 |
-| AF-0000000065895426 | fit | homo | 0 | 0 | 6 | 6 | 0 | 0 |
-| AF-0000000065912499 | fit | homo | 3 | 3 | 12 | 12 | 0 | 0 |
-| AF-0000000066252634 | fit | homo | 8 | 8 | 88 | 88 | 0 | 0 |
-| AF-0000000066280185 | fit | homo | 10 | 10 | 29 | 29 | 10 | 29 |
-| AF-0000000204760449 | fit | hetero | 10 | 10 | 19 | 19 | 0 | 4 |
-| AF-0000000210839694 | fit | hetero | 8 | 8 | 30 | 30 | 0 | 3 |
-| AF-0000000211157965 (FX-009) | fit | hetero | 9 | 9 | 62 | 62 | 1 | 18 |
-| AF-0000000066040060 | held out | homo | 162 | 162 | 1123 | **1124** | 0 | 1 |
-| AF-0000000066638351 | held out | homo | 388 | 388 | 851 | 851 | 0 | 0 |
-| AF-0000000070176159 | held out | homo | 373 | 373 | 1585 | 1585 | 5 | 50 |
-| AF-0000000204466612 | held out | hetero | 167 | 167 | 545 | 545 | 0 | 5 |
-| AF-0000000205111076 | held out | hetero | 39 | 39 | 249 | 249 | 0 | 4 |
-| AF-0000000210410419 | held out | hetero | 425 | 425 | 762 | 762 | 0 | 1 |
-| AF-0000000210452015 | held out | hetero | 399 | 399 | 1286 | 1286 | 0 | 0 |
-| AF-0000000211018007 | held out | hetero | 145 | 145 | 302 | 302 | 0 | 3 |
-| AF-0000000211047168 | held out | hetero | 241 | 241 | 755 | 755 | 0 | 5 |
-| AF-0000000212295307 | held out | homo | 45 | 45 | 175 | 175 | 0 | 10 |
-| AF-0000000065760001 | FTP, held out | homo | 97 | 97 | 561 | 561 | 88 | 402 |
-| AF-0000000065760035 | FTP, held out | homo | 295 | 295 | 1457 | 1457 | 103 | 369 |
-| AF-0000000065760002 | FTP, held out | homo | 77 | 77 | 190 | 190 | 77 | 162 |
-| AF-0000000065809625 | FTP | homo | 851 | 851 | 3537 | 3537 | 851 | 3533 |
+| Model | Set | Kind | Published bb | Computed bb | Published heavy | Computed heavy | Between bb (ours) | Between heavy (ours) | Heavy atoms >128 @6.8 | @7.2 | Clash pairs touching them |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AF-0000000065772787 | fit | homo | 4 | 4 | 20 | 20 | 0 | 0 | 0 | 0 | 0 |
+| AF-0000000065889468 (FX-001) | fit | homo | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 |
+| AF-0000000065895426 | fit | homo | 0 | 0 | 6 | 6 | 0 | 0 | 0 | 0 | 0 |
+| AF-0000000065912499 | fit | homo | 3 | 3 | 12 | 12 | 0 | 0 | 0 | 0 | 0 |
+| AF-0000000066252634 | fit | homo | 8 | 8 | 88 | 88 | 0 | 0 | 0 | 0 | 0 |
+| AF-0000000066280185 | fit | homo | 10 | 10 | 29 | 29 | 10 | 29 | 0 | 0 | 0 |
+| AF-0000000204760449 | fit | hetero | 10 | 10 | 19 | 19 | 0 | 4 | 0 | 0 | 0 |
+| AF-0000000210839694 | fit | hetero | 8 | 8 | 30 | 30 | 0 | 3 | 0 | 0 | 0 |
+| AF-0000000211157965 (FX-009) | fit | hetero | 9 | 9 | 62 | 62 | 1 | 18 | 0 | 0 | 0 |
+| AF-0000000066040060 | held out | homo | 162 | 162 | 1123 | 1123 | 0 | 1 | 31 | 274 | 275 |
+| AF-0000000066638351 | held out | homo | 388 | 388 | 851 | 851 | 0 | 0 | 0 | 10 | 16 |
+| AF-0000000070176159 | held out | homo | 373 | 373 | 1585 | 1585 | 5 | 50 | 282 | 940 | 936 |
+| AF-0000000204466612 | held out | hetero | 167 | 167 | 545 | 545 | 0 | 5 | 48 | 132 | 235 |
+| AF-0000000205111076 | held out | hetero | 39 | 39 | 249 | 249 | 0 | 4 | 0 | 0 | 0 |
+| AF-0000000210410419 | held out | hetero | 425 | 425 | 762 | 762 | 0 | 1 | 0 | 2 | 5 |
+| AF-0000000210452015 | held out | hetero | 399 | 399 | 1286 | 1286 | 0 | 0 | 87 | 293 | 248 |
+| AF-0000000211018007 | held out | hetero | 145 | 145 | 302 | 302 | 0 | 3 | 6 | 62 | 91 |
+| AF-0000000211047168 | held out | hetero | 241 | 241 | 755 | 755 | 0 | 5 | 27 | 99 | 204 |
+| AF-0000000212295307 | held out | homo | 45 | 45 | 175 | 175 | 0 | 10 | 0 | 0 | 0 |
+| AF-0000000065760001 | FTP | homo | 97 | 97 | 561 | 561 | 88 | 402 | 32 | 150 | 175 |
+| AF-0000000065760035 | FTP | homo | 295 | 295 | 1457 | 1457 | 103 | 369 | 62 | 244 | 312 |
+| AF-0000000065760002 | FTP | homo | 77 | 77 | 190 | 190 | 77 | 162 | 0 | 0 | 0 |
+| AF-0000000065809625 | FTP | homo | 851 | 851 | 3537 | 3537 | 851 | 3533 | 1624 | 3190 | 2840 |
 
-**45 of 46 published values reproduced exactly; the 46th is off by one.** Backbone: 23 of 23.
+("fit" and "held out" refer to the earlier empirical search, §5. The transcription involved no
+fitting, so every row is a test of it.)
 
-A fourth FTP model, `AF-0000000065760006` (published 0 / 34), could not be fetched: the FTP host
-refused the connection on two attempts. It is not in the table.
+**46 of 46 published values reproduced exactly.** Junction pairs (§3): 0 on every model.
 
-- **The disulfide exclusion** was added after the held-out run: without it,
-  `AF-0000000066638351` and `AF-0000000211047168` count 853 and 761, each SG–SG pair at disulfide
-  distance being the whole difference. `AF-0000000065809625` was 3553 without it.
-- **The one miss**, `AF-0000000066040060` heavy 1124 against 1123: the pair closest to its
-  threshold is B176 O to B565 CG at 1.9319 Å against 1.9320 Å, 0.0001 Å inside. The mmCIF stores
-  3 decimals, so the distance AFDB computed can differ by up to about 0.0017 Å. This is the
-  expected size of disagreement for one pair in about 1,100, and it was **not** tuned away.
-- **`AF-0000000065809625`** is the case that motivated the work: pDockQ 0.742 with ipSAE and LIS
-  exactly 0. All 851 of its backbone clashes are between the chains. Contrast the released
-  dimers with hundreds of clashes, where almost none are.
+- **The earlier one-off miss is resolved, and its earlier explanation was wrong.**
+  `AF-0000000066040060` heavy was 1124 against 1123 under the empirical rule, which excluded
+  only CYS SG–SG pairs; the explanation given was coordinate rounding at a pair 0.0001 Å inside
+  its threshold. The real cause is A214 CYS SG to A516 MET SD at **0.655 Å**, a severe overlap
+  that the kit's sulfur rule (any two sulfurs within 2.5 Å) silently excludes. Under the
+  kit's rules the count is 1123, as published.
+- **The neighbour cap removed nothing measurable.** 11 of 23 models have heavy atoms over the
+  cap at 7.2 Å, the most overlapping (`AF-0000000065809625`) 3,190 of them with 2,840 clash pairs
+  touching them, and every published heavy-atom count still equals the uncapped count. This is
+  what a nearest-first neighbour search predicts (§2.2). The undercount in §2.2 remains possible
+  for a search that returns neighbours in another order; it was not observed here. Treat a
+  published count on a very densely packed model as a lower bound.
+- **Between-chain counts** separate the groups `threshold-reference.md` §9 relies on: released
+  dimers with up to 425 whole-model backbone clashes have 0 to 10 between the chains; the four
+  unreleased ones have 77 to 851.
+- `AF-0000000065760006` (published 0 / 34) could not be fetched: the FTP host refused the
+  connection on two attempts.
 - **Run time** is under 2 s per model on a laptop, numpy only.
 
-## 5. What is not resolved
+## 5. Supporting evidence: the empirical search that preceded the transcription
 
-- **Strict `<` versus `<=`** cannot be decided from published integers; the module uses `<`.
-- **Coordinate precision.** AFDB mmCIFs carry 3 decimals, so a recomputed distance can differ
-  from the production one by up to about 0.0017 Å. A pair that close to its threshold can flip.
-  One held-out model is off by one heavy-atom clash for exactly this reason (§4).
-- **Elements other than C, N, O, S** never occur in AFDB models. The module carries Bondi's Se
-  (1.90 Å) for local selenomethionine files and refuses any other element rather than guessing a
-  radius.
-- **Disulfide exclusion scope.** The data show SG–SG pairs are excluded; whether AFDB excludes
-  every SG–SG pair or only those it recognises as bonded cannot be told apart, because no
-  non-bonded SG–SG pair under 2.16 Å occurs in the validation set. The module excludes every
-  CYS SG–SG pair.
+Before the kit was identified, the definition was recovered from published values alone, because
+no AFDB document states it: the FTP `README.txt` says only "Number of backbone atom clashes in
+the complex" / "Number of heavy-atom clashes in the complex"; the preprint (bioRxiv
+10.64898/2026.03.27.714458v2, and Research Square rs-9890026 v1) names the tool
+(`torch_cluster.radius_graph`) and no cutoff; the mmCIF's `_ma_qa_metric` has no description.
+
+A grid search over atom sets, within-chain exclusions, counting units and thresholds (uniform
+1.0–3.2 Å; `r_a + r_b - t`; `s * (r_a + r_b)`) on the 9 "fit" dimers found exactly one rule
+matching all 18 values: `s = 0.6`, residues at least 3 apart, atom pairs, which is the kit's
+`1 - clash_cutoff = 0.6` and `min_seq_sep = 3`. Its neighbours `s = 0.595` and `0.605` missed 4
+and 7 of the 18. Applied unchanged to the 14 held-out models, it then needed one addition (a
+cysteine disulfide exclusion) and left the one miss above. The search therefore found the kit's
+rule independently; it differed from the kit in three details, now settled by the code: the kit
+excludes **every** sulfur pair within 2.5 Å, not only CYS SG–SG; it drops OXT; and its sequence
+separation runs through both chains rather than applying within a chain only.
