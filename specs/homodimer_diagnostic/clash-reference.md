@@ -66,6 +66,16 @@ strictly (`clashes.py:586, 592`). With the radii **C 1.70, N 1.55, O 1.52, S 1.8
 - **Each pair once.** The radius graph returns both directions of every edge; the kernel keeps
   the one whose first residue index is lower (`clashes.py:590`).
 
+**AFDB's published counts can never include a sulfur-sulfur clash.** The sulfur rule is meant
+to set disulfide bonds aside, but it identifies sulfur by radius and accepts any distance up to
+2.5 Å, which is above the 2.16 Å S–S clash threshold, so every S–S pair that passes the clash
+test is also excluded. `AF-0000000066040060` is the example: A214 CYS SG and A516 MET SD sit
+**0.655 Å** apart, a severe overlap, and AFDB's `N_clash_heavyAtom` (1123) does not include it.
+This affects the **heavy-atom count only, never the backbone count**, which has no sulfur atoms
+and no sulfur step. The module reproduces this behaviour exactly in AFDB's two counts, because
+they must match what AFDB published. The fix in the toolkit is tracked separately as
+**AFPDBE-1726**. Our between-chain count (§3) **differs from AFDB's here on purpose.**
+
 ### 2.1 Questions the earlier version left open, answered from the code
 
 | Question | Answer | Where |
@@ -95,11 +105,22 @@ the **nearest** 128; with that, a clash partner (at most 2.16 Å away) is only l
 AFDB's counts are whole-model, and on released dimers almost all of their clashes are within one
 chain, so they cannot say whether two chains overlap. `ClashCounts.n_backbone_interchain` and
 `n_heavy_interchain` are therefore **this project's own definition**: every pair of atoms in
-different chains that passes the distance rule (and, for heavy atoms, the sulfur exclusion),
-**with no sequence-separation filter**. It uses the same atoms and radii as AFDB's counts. It
-differs from "AFDB's count restricted to between-chain pairs" only at the chain junction, which
-`ClashCounts.n_*_junction` reports; that was 0 on every validation model. The notebook labels it
-as its own.
+different chains that passes the distance rule, **with no sequence-separation filter**, using
+the same atoms and radii as AFDB's counts. The notebook labels it as its own.
+
+**Sulfur, deliberately unlike AFDB.** A pair is set aside only when it is chemically a
+disulfide: **both atoms cysteine SG, 1.8 to 2.5 Å apart inclusive** (`INTERCHAIN_DISULFIDE_RANGE`;
+an S–S bond is about 2.04 Å). Two SG atoms closer than 1.8 Å overlap rather than bond and are
+counted; SG–SD and SD–SD pairs are never bonds and are counted under the plain distance rule.
+The number set aside is reported next to the count (`n_disulfides_excluded`), so a reader can see
+when a disulfide was not counted as overlap. The backbone part is unaffected: it has no sulfur.
+
+So the between-chain count differs from "AFDB's count restricted to between-chain pairs" in two
+places, both reported: pairs at the chain junction (`n_*_junction`), and sulfur pairs AFDB's rule
+excludes and ours counts. On the 23 validation models both are zero: no model has a between-chain
+sulfur pair inside the clash threshold, and none has a between-chain disulfide. In particular the
+SG–SD overlap in `AF-0000000066040060` is **within chain A**, so it does not appear in the
+between-chain count either; within-chain counts follow AFDB's rules.
 
 ## 4. Validation
 
@@ -155,6 +176,9 @@ fitting, so every row is a test of it.)
   what a nearest-first neighbour search predicts (§2.2). The undercount in §2.2 remains possible
   for a search that returns neighbours in another order; it was not observed here. Treat a
   published count on a very densely packed model as a lower bound.
+- **The narrower between-chain sulfur rule (§3)** changes no count in this table: none of the 23
+  models has a between-chain sulfur pair inside the clash threshold (0 SG–SG disulfides set
+  aside, 0 sulfur overlaps), so the "Between" columns are identical under either rule.
 - **Between-chain counts** separate the groups `threshold-reference.md` §9 relies on: released
   dimers with up to 425 whole-model backbone clashes have 0 to 10 between the chains; the four
   unreleased ones have 77 to 851.

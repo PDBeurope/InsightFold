@@ -195,6 +195,7 @@ __all__ = [
     "CLASH_MIN_SEQ_SEPARATION",
     "CLASH_DISULFIDE_MAX",
     "CLASH_BACKBONE_ATOMS",
+    "INTERCHAIN_DISULFIDE_RANGE",
     "CLASH_RESIDUE_ATOMS",
     "CLASH_RESIDUE_ALIASES",
     "ChainAtoms",
@@ -3741,8 +3742,10 @@ def detect_interface(
 # released dimers most clashes are within one chain. `ClashCounts` therefore
 # carries a between-chain count that is **this project's own definition, not
 # AFDB's**: every pair of atoms in different chains that passes the distance
-# rule (and, for heavy atoms, the sulfur exclusion), with no sequence-separation
-# filter at all. That count, not the total, says two chains pass through each
+# rule, with no sequence-separation filter, setting aside only pairs that are
+# chemically a disulfide (both CYS SG, 1.8-2.5 Å; `INTERCHAIN_DISULFIDE_RANGE`).
+# Unlike the toolkit's rule, an SG-SD, SD-SD or too-close SG-SG overlap counts.
+# That count, not the total, says two chains pass through each
 # other, which is the failure that inflates pDockQ.
 #
 # **A separate atom parse, so the scores are untouched.** Everything else in this
@@ -3773,6 +3776,15 @@ bond, not a clash. Heavy-atom count only."""
 
 CLASH_BACKBONE_ATOMS: Tuple[str, ...] = ("N", "CA", "C", "O")
 """The toolkit's backbone selection: slots 0-3 of every residue."""
+
+INTERCHAIN_DISULFIDE_RANGE: Tuple[float, float] = (1.8, 2.5)
+"""**Ours, not the toolkit's.** In the between-chain count, a pair is set aside as
+a disulfide only when both atoms are cysteine SG and their distance lies in this
+range, inclusive (an S-S bond is about 2.04 Å). Two SG atoms closer than 1.8 Å
+overlap rather than bond, and SG-SD or SD-SD pairs are never bonds, so those are
+counted under the plain distance rule. AFDB's counts keep the toolkit's broader
+rule (any two sulfurs within 2.5 Å), which can never count an S-S clash; that is
+tracked separately as AFPDBE-1726."""
 
 CLASH_RESIDUE_ATOMS: Dict[str, Tuple[str, ...]] = {
     "ALA": ("N", "CA", "C", "O", "CB"),
@@ -4029,11 +4041,19 @@ class ClashCounts:
         n_backbone_interchain: **Ours, not AFDB's.** Backbone pairs between
                                `chain_x` and `chain_y` under the distance rule,
                                with no sequence-separation filter.
-        n_heavy_interchain:    **Ours, not AFDB's.** The same for heavy atoms,
-                               sulfur pairs within 2.5 Å still excluded.
+        n_heavy_interchain:    **Ours, not AFDB's.** The same for heavy atoms;
+                               only CYS SG-SG pairs at 1.8-2.5 Å are set aside.
         residues_x:            `label_seq_id` of the `chain_x` residues with an atom
                                in a between-chain heavy-atom clash, sorted, unique.
         residues_y:            The same for `chain_y`.
+        n_disulfides_excluded: Between-chain CYS SG-SG pairs that pass the distance
+                               rule but were set aside as disulfides. Reported so a
+                               reader can see a bond was not counted as overlap.
+        n_backbone_junction:   Between-chain backbone clashes AFDB's rules leave out
+                               because the residues are fewer than 3 apart on its
+                               residue index, which runs straight from the end of
+                               one chain into the start of the next. Normally 0.
+        n_heavy_junction:      The same for heavy atoms.
     """
 
     chain_x: str
@@ -4046,18 +4066,9 @@ class ClashCounts:
     n_heavy_interchain: int
     residues_x: np.ndarray
     residues_y: np.ndarray
-
-    @property
-    def n_backbone_junction(self) -> int:
-        """Between-chain backbone clashes AFDB's count leaves out because the two
-        residues are fewer than 3 apart on its residue index, which runs straight
-        from the end of one chain into the start of the next. Normally 0."""
-        return self.n_backbone_interchain - (self.n_backbone - self.n_backbone_intrachain)
-
-    @property
-    def n_heavy_junction(self) -> int:
-        """The same for heavy atoms."""
-        return self.n_heavy_interchain - (self.n_heavy - self.n_heavy_intrachain)
+    n_disulfides_excluded: int = 0
+    n_backbone_junction: int = 0
+    n_heavy_junction: int = 0
 
 
 def count_clashes(
@@ -4092,10 +4103,13 @@ def count_clashes(
     packed AFDB's published value can be lower.
 
     The between-chain counts are **this project's definition, not AFDB's**:
-    every pair of `chain_x` and `chain_y` atoms that passes the distance rule and,
-    for heavy atoms, the sulfur exclusion, with no sequence-separation filter.
-    They say whether the chains overlap; AFDB's totals cannot, because most of
-    their clashes are within one chain.
+    every pair of `chain_x` and `chain_y` atoms that passes the distance rule, with
+    no sequence-separation filter, except a pair that is chemically a disulfide
+    (both cysteine SG, 1.8-2.5 Å apart, `INTERCHAIN_DISULFIDE_RANGE`), which is set
+    aside and counted in `n_disulfides_excluded`. Unlike the toolkit's sulfur rule,
+    an SG-SD, SD-SD or closer-than-1.8 Å SG-SG overlap counts. They say whether the
+    chains overlap; AFDB's totals cannot, because most of their clashes are within
+    one chain.
 
     Args:
         atoms:        From `parse_heavy_atoms`, chains in file order.
@@ -4117,8 +4131,10 @@ def count_clashes(
     apart: a between-chain clash AFDB counts too (A1 and B1 are 4 apart on its
     residue index A1, A2, A3, A4, B1, B2). A4 CB and B1 CG, 1.9 Å apart: a
     between-chain clash AFDB does **not** count, because A4 and B1 are adjacent on
-    that index. The two SG atoms are a disulfide. The OXT has no slot in the
-    toolkit and is dropped, though it sits 1.0 Å from B1 N.
+    that index. A3 SG and B2 SG, 2.05 Å apart, are a disulfide: nobody counts it.
+    A3 SG to B3 MET SD (1.5 Å) and to B4 SG (1.2 Å, too close to be a bond) are
+    sulfur overlaps: ours counts both, AFDB's rules count neither. The OXT has no
+    slot in the toolkit and is dropped, though it sits 1.0 Å from B1 N.
 
     >>> cif = '''loop_
     ... _atom_site.group_PDB
@@ -4140,6 +4156,8 @@ def count_clashes(
     ... ATOM N B 1 LEU 10.0 0.0 -1.5
     ... ATOM CG B 1 LEU 30.0 0.0 1.9
     ... ATOM SG B 2 CYS 50.0 2.05 0.0
+    ... ATOM SD B 3 MET 50.0 -1.5 0.0
+    ... ATOM SG B 4 CYS 50.0 0.0 1.2
     ... '''
     >>> clashes = count_clashes(parse_heavy_atoms(cif), 'A', 'B')
     >>> clashes.n_backbone, clashes.n_heavy                    # AFDB's two counts
@@ -4147,11 +4165,11 @@ def count_clashes(
     >>> clashes.n_backbone_intrachain, clashes.n_heavy_intrachain
     (1, 1)
     >>> clashes.n_backbone_interchain, clashes.n_heavy_interchain  # ours
-    (1, 2)
-    >>> clashes.n_heavy_junction
-    1
+    (1, 4)
+    >>> clashes.n_disulfides_excluded, clashes.n_heavy_junction
+    (1, 1)
     >>> clashes.residues_x.tolist(), clashes.residues_y.tolist()
-    ([1, 4], [1])
+    ([1, 3, 4], [1, 3, 4])
     """
     for chain in (chain_x, chain_y):
         if chain not in atoms:
@@ -4164,6 +4182,7 @@ def count_clashes(
                                 for k, c in enumerate(order)])
     res_ids = np.concatenate([atoms[c].res_ids for c in order])
     names = np.concatenate([atoms[c].atom_names for c in order])
+    res_names = np.concatenate([atoms[c].res_names for c in order])
     radius = np.array([CLASH_VDW_RADII.get(name[:1], CLASH_VDW_DEFAULT) for name in names.tolist()],
                       dtype=np.float32)
     backbone = np.isin(names, CLASH_BACKBONE_ATOMS)
@@ -4186,7 +4205,10 @@ def count_clashes(
     kx, ky = order.index(chain_x), order.index(chain_y)
     pair = (((chain_of[i] == kx) & (chain_of[j] == ky))
             | ((chain_of[i] == ky) & (chain_of[j] == kx)))
-    ours_heavy = within_distance & pair & ~disulfide
+    cys_sg = (names == "SG") & (res_names == "CYS")
+    low, high = INTERCHAIN_DISULFIDE_RANGE
+    bonded = cys_sg[i] & cys_sg[j] & (dist >= np.float32(low)) & (dist <= np.float32(high))
+    ours_heavy = within_distance & pair & ~bonded
     ours_backbone = within_distance & pair & both_backbone
     ends = np.concatenate([i[ours_heavy], j[ours_heavy]])
     return ClashCounts(
@@ -4199,6 +4221,9 @@ def count_clashes(
         n_heavy_interchain=int(ours_heavy.sum()),
         residues_x=np.unique(res_ids[ends[chain_of[ends] == kx]]).astype(np.int32),
         residues_y=np.unique(res_ids[ends[chain_of[ends] == ky]]).astype(np.int32),
+        n_disulfides_excluded=int((within_distance & pair & bonded).sum()),
+        n_backbone_junction=int((ours_backbone & ~separated).sum()),
+        n_heavy_junction=int((ours_heavy & ~separated).sum()),
     )
 
 
@@ -4284,6 +4309,12 @@ def parse_global_qa_metrics(cif_text: str) -> Dict[str, float]:
     return values
 
 
+def _disulfide_note(clashes: ClashCounts) -> str:
+    """`'1 SG-SG disulfide set aside'`, for printing beside the between-chain count."""
+    n = clashes.n_disulfides_excluded
+    return f"{n} SG-SG disulfide{'' if n == 1 else 's'} set aside"
+
+
 def format_clash_report(
     clashes: ClashCounts,
     label_x: "Optional[str | ChainLabel]" = None,
@@ -4318,7 +4349,7 @@ def format_clash_report(
     ... # doctest: +NORMALIZE_WHITESPACE
     Steric clashes (atom pairs closer than 0.6 x the sum of their van der Waals radii):
                                      backbone  heavy-atom
-      between the chains (ours)           851        3533
+      between the chains (ours)           851        3533   (0 SG-SG disulfides set aside)
       within a chain                        0           4
       whole model (AFDB's rules)          851        3537
       published by AFDB                   851        3537   (agrees)
@@ -4334,7 +4365,7 @@ def format_clash_report(
              f"van der Waals radii):",
              f"  {'':{w}s}{'backbone':>10s}{'heavy-atom':>12s}",
              f"  {'between the chains (ours)':{w}s}{clashes.n_backbone_interchain:>10d}"
-             f"{clashes.n_heavy_interchain:>12d}",
+             f"{clashes.n_heavy_interchain:>12d}   ({_disulfide_note(clashes)})",
              f"  {'within a chain':{w}s}{clashes.n_backbone_intrachain:>10d}{clashes.n_heavy_intrachain:>12d}",
              f"  {'whole model (AFDB' + chr(39) + 's rules)':{w}s}{clashes.n_backbone:>10d}{clashes.n_heavy:>12d}"]
     published = published or {}
@@ -7927,7 +7958,8 @@ def format_localisation_report(
     if clashes is not None:
         lines.append(f"Clashes between the chains (this notebook's count): {clashes.n_backbone_interchain} backbone and "
                      f"{clashes.n_heavy_interchain} heavy-atom pairs "
-                     f"({len(clashes.residues_x)} and {len(clashes.residues_y)} residues)"
+                     f"({len(clashes.residues_x)} and {len(clashes.residues_y)} residues; "
+                     f"{_disulfide_note(clashes)})"
                      + (": the chains overlap" if overlapping else ""))
     lines.append("")
     best, core = loc.pdockq2.winning_direction, loc.pdockq2_core.winning_direction
@@ -12805,7 +12837,7 @@ def format_interface_statistics(
         overlap = '  (chains overlap)' if clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT else ''
         lines += [
             f'  Clashes between chains (ours): {clashes.n_backbone_interchain} backbone, '
-            f'{clashes.n_heavy_interchain} heavy-atom{overlap}',
+            f'{clashes.n_heavy_interchain} heavy-atom, {_disulfide_note(clashes)}{overlap}',
             f'  Clashes, whole model  : {clashes.n_backbone} backbone, {clashes.n_heavy} heavy-atom '
             f'(AFDB N_clash_backbone, N_clash_heavyAtom)',
         ]

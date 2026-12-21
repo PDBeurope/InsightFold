@@ -555,6 +555,7 @@ def _clash_payload(session) -> Optional[Dict[str, Any]]:
     return {
         "n_backbone_interchain": clashes.n_backbone_interchain,
         "n_heavy_atom_interchain": clashes.n_heavy_interchain,
+        "n_disulfides_excluded_interchain": clashes.n_disulfides_excluded,
         "n_backbone": clashes.n_backbone,
         "n_heavy_atom": clashes.n_heavy,
         "n_backbone_intrachain": clashes.n_backbone_intrachain,
