@@ -21,6 +21,7 @@ python scripts/dimerdx.py diagnose <dir>      # writes diagnosis.json and report
 - `driver`: the stretch whose removal raises pDockQ2 most, if by at least 0.05.
 - `reading`: `pdockq2_passes`, `one_segment` (the driver alone explains the failure), `low_plddt_contacts_spread` (the core passes, no single stretch does), `no_confident_core`, or `not_localised`.
 - `ipsae_footprint`: how many inter-chain PAE cells ipSAE reads and how few are interface contacts.
+- `pdockq_inflated_by_overlap`: `true` when pDockQ is green, ipSAE_d0res and LIS are both red, and the chains clash at more than 10 backbone atom pairs (`interface.clashes.n_backbone_interchain`). Then the contact count pDockQ is built on is inflated by overlapping chains: say so, and do not treat pDockQ as evidence for an interface. It can only be `true` below AFDB's release thresholds, because every released dimer has ipSAE >= 0.6.
 
 Name the driver's residue range and say what it is (low pLDDT, or confident residues with high PAE against the partner). Do not say whether it belongs at the interface: the scores cannot tell.
 
@@ -41,6 +42,7 @@ Typical patterns:
 - **ipSAE passes, pDockQ2 fails**: the chains are confidently placed relative to each other, but the contacting residues themselves have middling pLDDT or PAE. Check `interface_plddt_mean` and `contact_pae_median`. pDockQ2 needs roughly `pLDDT x ptm >= 64` to reach 0.23, for example pLDDT 85 with contact PAE under about 6 A.
 - **pDockQ2 passes, ipSAE fails**: a small, sharp contact patch inside a pair whose overall relative placement is uncertain, for example a flexible or multi-domain chain. Check `interchain_pae_fraction_below_10`.
 - **Both fail but the structure looks docked**: check `n_contact_pairs`; a handful of contacts with low pLDDT is usually a tail, not an interface.
+- **pDockQ high, ipSAE and LIS near 0**: check `interface.clashes.n_backbone_interchain`. In AFDB's most extreme cases of this pattern every model has backbone clashes; the chains pass through each other, each overlapping residue counts as a contact, and pDockQ reads no PAE to notice. `pdockq_inflated_by_overlap` names it. With no clashes between the chains the pattern has other causes, so do not name overlap.
 
 ## Things to know
 - Quote numbers from the JSON. Never infer a band from a value yourself: thresholds live in the code.

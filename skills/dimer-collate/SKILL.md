@@ -12,7 +12,7 @@ python scripts/dimerdx.py cohort <run_dir>       # writes <run_dir>/cohort.tsv, 
 ```
 
 ## Output
-One row with: identity and quadrant, the seven scores, interface size and confidence, and, when present, the experimental comparison (`dockq`, `fnat`, `irmsd`, `interface_lddt_ca`, `complex_tm_score`, coverage). `errors` lists any step that failed.
+One row with: identity and quadrant, the seven scores, interface size and confidence, steric clashes (`n_clash_backbone_interchain`, `n_clash_heavy_atom_interchain`, the whole-model `n_clash_backbone` / `n_clash_heavy_atom`, AFDB's `published_n_clash_*`, `chains_overlap`, `pdockq_inflated_by_overlap`), and, when present, the experimental comparison (`dockq`, `fnat`, `irmsd`, `interface_lddt_ca`, `complex_tm_score`, coverage). `errors` lists any step that failed.
 
 ## Things to know
 - Missing steps give empty cells, not errors. The skill never recomputes anything.
