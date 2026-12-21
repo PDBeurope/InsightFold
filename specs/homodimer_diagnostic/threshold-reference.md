@@ -628,7 +628,13 @@ whether the two chains pass through each other, so that pDockQ's contact count i
 
 | Constant | Value | Applied to | Provenance |
 |---|---|---|---|
-| `INTERCHAIN_CLASH_LIMIT` | **10** | backbone clashes *between the two chains*, overlap when `>` | **HEURISTIC**, borrowing AFDB's earlier number |
+| `OVERLAP_MIN_CLASHES` | **10** (provisional) | backbone clashes *between the two chains* (ours), overlap when `>=` | **HEURISTIC**, DERIVED from the 2026-12-21 atlas analysis; borrows AFDB's earlier number |
+
+**Changed 2026-12-21 (score readings).** This constant was `INTERCHAIN_CLASH_LIMIT`, tested with
+`>`. The cohort analysis that defined the Section 7.5 readings (§11) tested `>= 10`, so the
+constant was renamed and its test changed to `>=`, and every use (Section 2's "the chains
+overlap", `contacts_inflated_by_overlap`, reading (a)) now shares it, so no two parts of the
+notebook can disagree at exactly 10. The cohort rerun will set the final value.
 
 The clash definition itself (what counts as one clash) is in `clash-reference.md`.
 
@@ -650,7 +656,7 @@ and LIS 0) all 851 of its backbone clashes are.
 between the two groups above (at most 5 against at least 77), but that is 14 models, not a
 calibration. Present it as this notebook's own line.
 
-**What the flag means.** Above 10, the report says the chains overlap and that pDockQ counts
+**What the flag means.** At 10 or more, the report says the chains overlap (reading (a), §11) and that pDockQ counts
 those contacts. When in addition pDockQ is green while ipSAE_d0res and LIS are red, Section 7.5
 says pDockQ's contact count is inflated by overlapping chains. Across AFDB's 17 M homodimers the
 most extreme high-pDockQ, near-zero-ipSAE cases all carry backbone clashes (median 749, reported
@@ -679,6 +685,42 @@ found this the commonest reason Section 7.5 could not explain a disagreement.
 model, `AF-0000000204760449`, has 7.8% and 8.2%; most released models are above 10%. 5% is a round
 number that catches the first and not the second. It is a judgement call on 23 models, not a
 calibration, and Kim 2024 publishes nothing on it. Present it as this notebook's own line.
+
+---
+
+## 11. Section 7.5 score readings
+
+Explanations of why the five scores disagree, not quality verdicts: no traffic light, no
+pass/fail, nothing here enters `THRESHOLDS`. Each reading prints only when its conditions hold;
+several may print together. The definitions are the ones the **2026-12-21 atlas analysis** tested
+on about 820 dimers whose scores disagree, where these three causes covered most of what the
+pDockQ2 localisation (§7.5's earlier readings) left unexplained. Every number is **HEURISTIC,
+DERIVED from that analysis**, and provisional until the cohort rerun.
+
+| Constant | Value | Reading | Test |
+|---|---|---|---|
+| `OVERLAP_MIN_CLASHES` | 10 | (a) overlapping chains | between-chain backbone clashes (ours, `clash-reference.md` §3) `>=` 10. Shared with §9 |
+| `LOW_CONFIDENCE_INTERFACE_MIN_FRACTION` | 0.9 | (b) low-confidence interface | share of contact pairs with at least one residue below pLDDT 70 (`LOCALISATION_PLDDT_CUTOFF`) `>=` 0.9 |
+| `UNCERTAIN_PLACEMENT_MAX_IPSAE` | 0.60 | (c) uncertain placement | ipSAE_d0res `<` 0.60 |
+| `UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT` | 70 | (c) | mean interface pLDDT (`InterfacePLDDT.mean_interface`, pDockQ's own) `>=` 70 |
+| `UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE` | 5.0 Å | (c) | median PAE over the contact pairs, both directions pooled, `>=` 5 |
+| `UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION` | 0.5 | (c) | share of low-pLDDT contact pairs, as in (b), `<` 0.5; and (a) does not apply |
+| `SCORE_PATCH_TOLERANCE` | 0.05 | residue level | residues whose per-residue value is within 0.05 of the top residue's, in the same direction |
+
+**(d) No known pattern** prints when the five independent scores (`AGREEMENT_SCORES`) are not all
+in one colour band and **no explanation applies**. "Explanation" means (a), (b), (c), the LIS
+support sentence (§10), or one of the pDockQ2 localisation readings that names a cause
+(`one_segment`, `low_plddt_contacts_spread`, `no_confident_core`). The instruction that
+introduced (d) said "no reading applies" without listing them; counting the earlier readings is
+this project's interpretation, chosen because the cohort analysis treated them as causes already
+accounted for.
+
+**Residue level (ipSAE_d0res and ipTM_d0chn).** No cutoff decides anything here except
+`SCORE_PATCH_TOLERANCE`: the top residue is the argmax of the winning direction's per-residue
+profile (the residue whose value *is* the score), "at the interface" uses the contact definition
+(CB-CB within 8 Å, CA for glycine), and the ipTM row fraction uses ipSAE's own PAE cutoff
+(10 Å, `PAE_CUTOFF`) to say how much of the top residue's partner row ipTM averages over and ipSAE
+leaves out.
 
 ---
 
