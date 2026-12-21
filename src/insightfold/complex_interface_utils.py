@@ -249,7 +249,7 @@ __all__ = [
     "AFDB_RELEASE_SCALE",
     "AFDBHighConfidence",
     "afdb_high_confidence",
-    "INTERCHAIN_CLASH_LIMIT",
+    "OVERLAP_MIN_CLASHES",
     # Section 7: one summary object for the table and the prose (R080)
     "BAND_COLOUR_HEX",
     "SCORE_DESCRIPTIONS",
@@ -277,6 +277,21 @@ __all__ = [
     "format_lis_support",
     "LIS_SPARSE_SUPPORT_FRACTION",
     "lis_support_is_sparse",
+    # Section 7.5 score readings
+    "LOW_CONFIDENCE_INTERFACE_MIN_FRACTION",
+    "UNCERTAIN_PLACEMENT_MAX_IPSAE",
+    "UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT",
+    "UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE",
+    "UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION",
+    "SCORE_PATCH_TOLERANCE",
+    "localisation_reading",
+    "contact_pae_median",
+    "scores_disagree",
+    "ScoreReadings",
+    "score_readings",
+    "TopResidue",
+    "top_residue",
+    "format_top_residue",
     # plotting: style and palette
     "NOTEBOOK_RC_PARAMS",
     "apply_plot_style",
@@ -4343,7 +4358,7 @@ def format_clash_report(
 
     Returns:
         A block of text. Ends with a statement that the chains overlap when the
-        between-chain backbone count is above `INTERCHAIN_CLASH_LIMIT`.
+        between-chain backbone count is at least `OVERLAP_MIN_CLASHES`.
 
     Example
     -------
@@ -4392,7 +4407,7 @@ def format_clash_report(
     if clashes.n_backbone_junction or clashes.n_heavy_junction:
         lines.append(f"{clashes.n_heavy_junction} between-chain pair(s) sit where one chain ends and the "
                      "next begins; AFDB's rules leave them out, ours keep them.")
-    if clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT:
+    if clashes.n_backbone_interchain >= OVERLAP_MIN_CLASHES:
         lines.append(f"The chains overlap: {clashes.n_backbone_interchain} backbone atom pairs between "
                      "them are closer than atoms can be.")
         lines.append("pDockQ counts every CB-CB pair within the contact cutoff, so overlapping chains add")
@@ -6861,14 +6876,14 @@ def afdb_high_confidence(ipsae_d0res: float, pdockq2: float) -> AFDBHighConfiden
     )
 
 
-INTERCHAIN_CLASH_LIMIT: int = 10
-"""Backbone clashes **between the two chains** above which the chains are said to
-overlap (`threshold-reference.md` §9). HEURISTIC: 10 is the whole-model
-`clash_backbone` limit of an earlier AFDB manuscript version, which the v2
-preprint dropped; here it is applied to the inter-chain part only, because AFDB's
-whole-model count is mostly within-chain clashes that say nothing about the
-interface. Not a confidence score: it has no traffic light and is not in
-`THRESHOLDS`."""
+OVERLAP_MIN_CLASHES: int = 10
+"""Backbone clashes **between the two chains** (this project's count) at or above
+which the chains are said to pass through each other (`threshold-reference.md`
+§9 and §11, reading (a)). HEURISTIC, DERIVED from the 2026-12-21 atlas analysis,
+which tested `>= 10`; provisional until the cohort rerun sets it. 10 is the
+whole-model `clash_backbone` limit of an earlier AFDB manuscript version, applied
+here to the between-chain part only. Formerly `INTERCHAIN_CLASH_LIMIT` with `>`.
+Not a confidence score: it has no traffic light and is not in `THRESHOLDS`."""
 
 
 LIS_SPARSE_SUPPORT_FRACTION: float = 0.05
@@ -7975,7 +7990,7 @@ def contacts_inflated_by_overlap(
     """
     True when pDockQ's contact count is inflated by overlapping chains: pDockQ is
     green, ipSAE_d0res and LIS are both red, and the chains clash at the backbone
-    more than `INTERCHAIN_CLASH_LIMIT` times.
+    at least `OVERLAP_MIN_CLASHES` times.
 
     Why this combination names a cause. pDockQ is mean interface pLDDT times
     log10 of the number of CB-CB contacts and reads no PAE, so two chains that pass
@@ -8002,11 +8017,420 @@ def contacts_inflated_by_overlap(
     >>> contacts_inflated_by_overlap(scores, within_chain)
     False
     """
-    if clashes is None or clashes.n_backbone_interchain <= INTERCHAIN_CLASH_LIMIT:
+    if clashes is None or clashes.n_backbone_interchain < OVERLAP_MIN_CLASHES:
         return False
     return (traffic_light(scores['pdockq'], 'pdockq')[0] == 'green'
             and traffic_light(scores['ipsae_d0res'], 'ipsae_d0res')[0] == 'red'
             and traffic_light(scores['lis'], 'lis')[0] == 'red')
+
+
+# --- Score readings (Section 7.5) ------------------------------------------
+# Plain-word explanations of why the five scores disagree. They are not quality
+# verdicts: no traffic light, no pass or fail. Each prints only when its
+# conditions hold, and several may print together. The definitions are the ones
+# the 2026-12-21 atlas analysis tested on about 820 dimers whose scores disagree
+# (`threshold-reference.md` §11); every cutoff below is transcribed from there.
+#
+#   (a) overlapping chains        between-chain backbone clashes >= OVERLAP_MIN_CLASHES
+#   (b) low-confidence interface  >= 90% of contacts touch a residue below pLDDT 70
+#   (c) uncertain placement       ipSAE < 0.60, interface pLDDT >= 70, median contact
+#                                 PAE >= 5 Å, < 50% low-pLDDT contacts, and not (a)
+#   (d) no known pattern          the five scores are not all one colour and nothing
+#                                 explains it: not (a), (b), (c), sparse LIS support,
+#                                 or a pDockQ2 localisation reading that names a cause
+#
+# The residue-level reading says which single residue sets ipSAE_d0res and
+# ipTM_d0chn: both scores are literally one residue's value, the best row in the
+# best direction (`ipsae_v4.py:827-844`).
+
+LOW_CONFIDENCE_INTERFACE_MIN_FRACTION: float = 0.9
+"""Reading (b): share of contact pairs involving a residue below pLDDT 70 at or
+above which the interface is called low-confidence. HEURISTIC, DERIVED from the
+2026-12-21 atlas analysis (`threshold-reference.md` §11)."""
+
+UNCERTAIN_PLACEMENT_MAX_IPSAE: float = 0.60
+"""Reading (c): ipSAE_d0res below this. HEURISTIC, DERIVED (§11)."""
+
+UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT: float = 70.0
+"""Reading (c): mean interface pLDDT at or above this. HEURISTIC, DERIVED (§11)."""
+
+UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE: float = 5.0
+"""Reading (c): median PAE over the contact pairs (both directions) at or above
+this, in Angstrom. HEURISTIC, DERIVED (§11)."""
+
+UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION: float = 0.5
+"""Reading (c): share of low-pLDDT contact pairs below this. HEURISTIC, DERIVED (§11)."""
+
+SCORE_PATCH_TOLERANCE: float = 0.05
+"""Residue level: residues whose per-residue value is within this of the top
+residue's, in the same direction, form the patch. HEURISTIC, DERIVED (§11)."""
+
+_EXPLAINING_LOCALISATIONS: Tuple[str, ...] = ("one_segment", "low_plddt_contacts_spread",
+                                             "no_confident_core")
+"""pDockQ2 localisation readings that name a cause, so count as an explanation for (d)."""
+
+
+def localisation_reading(loc: InterfaceLocalisation) -> str:
+    """
+    The name of the pDockQ2 reading Section 7.5 prints, as one word:
+    `pdockq2_passes`, `one_segment`, `low_plddt_contacts_spread`,
+    `no_confident_core` or `not_localised`. The same branches, in the same order,
+    as `format_localisation_report`'s prose.
+    """
+    if loc.pdockq2.score >= AFDB_PDOCKQ2_MIN:
+        return "pdockq2_passes"
+    if loc.driver_explains_pdockq2:
+        return "one_segment"
+    if loc.low_confidence_explains_pdockq2:
+        return "low_plddt_contacts_spread"
+    if loc.n_core_pairs == 0:
+        return "no_confident_core"
+    return "not_localised"
+
+
+def contact_pae_median(contacts: InterfaceContacts, pair: ChainPairPAE) -> float:
+    """
+    Median PAE over the contact pairs, both directions pooled (each contact gives
+    `PAE[x, y]` and `PAE[y, x]`). `nan` with no contacts. This is the
+    pipeline's `contact_pae_median`.
+
+    >>> c = InterfaceContacts('A', 'B', np.zeros((2, 2)), np.array([[True, False], [False, True]]),
+    ...                       np.array([True, True]), np.array([True, True]), 8.0)
+    >>> z = np.zeros((2, 2), dtype=np.float32)
+    >>> pae = ChainPairPAE('A', 'B', np.array([[2.0, 30], [30, 4.0]]), np.array([[6.0, 30], [30, 8.0]]), z, z)
+    >>> contact_pae_median(c, pae)
+    5.0
+    """
+    mask = contacts.contact_mask
+    if not mask.any():
+        return float("nan")
+    values = np.concatenate([np.asarray(pair.block_xy, dtype=float)[mask],
+                             np.asarray(pair.block_yx, dtype=float).T[mask]])
+    return float(np.median(values))
+
+
+def scores_disagree(summary: "ConfidenceSummary") -> bool:
+    """True when the five independent scores (`AGREEMENT_SCORES`) are not all in one
+    colour band.
+
+    >>> scores_disagree(summarise_scores({'ipsae_d0res': 0.9, 'iptm_d0chn': 0.9,
+    ...                                   'pdockq': 0.6, 'pdockq2': 0.6, 'lis': 0.5}))
+    False
+    >>> scores_disagree(summarise_scores({'ipsae_d0res': 0.1, 'iptm_d0chn': 0.2,
+    ...                                   'pdockq': 0.7, 'pdockq2': 0.01, 'lis': 0.0}))
+    True
+    """
+    return len({row.colour for row in summary.independent}) > 1
+
+
+@dataclass(frozen=True)
+class ScoreReadings:
+    """
+    Which Section 7.5 readings apply, and the numbers each one quotes.
+
+    Attributes:
+        overlap:                  (a) the chains pass through each other.
+        low_confidence_interface: (b) nearly every contact involves a low-pLDDT residue.
+        uncertain_placement:      (c) confident chains, uncertain relative placement.
+        no_pattern:               (d) the scores disagree and nothing explains it.
+        scores_disagree:          The five scores are not all one colour.
+        lis_sparse:               LIS rests on very few pairs (`lis_support_is_sparse`).
+        pdockq2_explained:        A pDockQ2 localisation reading names a cause.
+        n_backbone_interchain:    Between-chain backbone clashes (ours), or `None`.
+        fraction_low_contacts:    Share of contacts touching a residue below pLDDT 70.
+        n_contact_pairs:          Contact pairs, pDockQ's count.
+        contact_pae_median:       Median PAE over the contact pairs, both directions.
+        interface_plddt_mean:     Mean interface pLDDT.
+        ipsae:                    ipSAE_d0res.
+    """
+
+    overlap: bool
+    low_confidence_interface: bool
+    uncertain_placement: bool
+    no_pattern: bool
+    scores_disagree: bool
+    lis_sparse: bool
+    pdockq2_explained: bool
+    n_backbone_interchain: Optional[int]
+    fraction_low_contacts: float
+    n_contact_pairs: int
+    contact_pae_median: float
+    interface_plddt_mean: float
+    ipsae: float
+
+    @property
+    def any_mechanism(self) -> bool:
+        """Any explanation at all: (a), (b), (c), sparse LIS, or a pDockQ2 cause."""
+        return (self.overlap or self.low_confidence_interface or self.uncertain_placement
+                or self.lis_sparse or self.pdockq2_explained)
+
+
+def score_readings(
+    ipsae: float,
+    n_backbone_interchain: Optional[int],
+    fraction_low_contacts: float,
+    n_contact_pairs: int,
+    contact_pae_median: float,
+    interface_plddt_mean: float,
+    scores_disagree: bool,
+    lis_sparse: bool = False,
+    pdockq2_explained: bool = False,
+) -> ScoreReadings:
+    """
+    Decide which Section 7.5 readings apply. Pure arithmetic on numbers the
+    notebook has already computed, so each reading can be checked on its own.
+    The definitions are `threshold-reference.md` §11, exactly as the 2026-12-21
+    atlas analysis tested them.
+
+    Args:
+        ipsae:                 ipSAE_d0res.
+        n_backbone_interchain: Between-chain backbone clashes (ours), or `None` when
+                               no clash count is available ((a) then never applies).
+        fraction_low_contacts: Share of contact pairs with a residue below pLDDT 70.
+        n_contact_pairs:       Contact pairs.
+        contact_pae_median:    Median PAE over the contact pairs, both directions.
+        interface_plddt_mean:  Mean interface pLDDT.
+        scores_disagree:       The five scores are not all one colour.
+        lis_sparse:            LIS rests on very few pairs.
+        pdockq2_explained:     A pDockQ2 localisation reading names a cause.
+
+    Returns:
+        A `ScoreReadings`.
+
+    Example
+    -------
+    (a) fires on 851 between-chain clashes and not on 9; it also blocks (c):
+
+    >>> base = dict(ipsae=0.0, fraction_low_contacts=0.02, n_contact_pairs=4072,
+    ...             contact_pae_median=28.0, interface_plddt_mean=90.2, scores_disagree=True)
+    >>> r = score_readings(n_backbone_interchain=851, **base)
+    >>> r.overlap, r.uncertain_placement, r.no_pattern
+    (True, False, False)
+
+    Without the clashes the same numbers are (c), uncertain placement:
+
+    >>> r = score_readings(n_backbone_interchain=9, **base)
+    >>> r.overlap, r.uncertain_placement
+    (False, True)
+
+    (c) does not fire when the contact PAE is low:
+
+    >>> score_readings(n_backbone_interchain=0, **{**base, 'contact_pae_median': 3.0}).uncertain_placement
+    False
+
+    (b) fires at 90% low-pLDDT contacts and not at 50%:
+
+    >>> low = dict(ipsae=0.3, n_backbone_interchain=0, n_contact_pairs=40,
+    ...            contact_pae_median=12.0, interface_plddt_mean=55.0, scores_disagree=True)
+    >>> score_readings(fraction_low_contacts=0.9, **low).low_confidence_interface
+    True
+    >>> score_readings(fraction_low_contacts=0.5, **low).low_confidence_interface
+    False
+
+    Two readings at once: overlapping chains built at low confidence:
+
+    >>> r = score_readings(**{**low, 'n_backbone_interchain': 120, 'fraction_low_contacts': 0.95})
+    >>> r.overlap, r.low_confidence_interface, r.uncertain_placement, r.no_pattern
+    (True, True, False, False)
+
+    (d) fires only when the scores disagree and nothing explains it:
+
+    >>> quiet = dict(ipsae=0.7, n_backbone_interchain=0, fraction_low_contacts=0.1,
+    ...              n_contact_pairs=80, contact_pae_median=3.0, interface_plddt_mean=85.0)
+    >>> score_readings(scores_disagree=True, **quiet).no_pattern
+    True
+    >>> score_readings(scores_disagree=False, **quiet).no_pattern
+    False
+    >>> score_readings(scores_disagree=True, pdockq2_explained=True, **quiet).no_pattern
+    False
+    """
+    overlap = n_backbone_interchain is not None and n_backbone_interchain >= OVERLAP_MIN_CLASHES
+    low_confidence = n_contact_pairs > 0 and fraction_low_contacts >= LOW_CONFIDENCE_INTERFACE_MIN_FRACTION
+    uncertain = (n_contact_pairs > 0 and not overlap
+                 and ipsae < UNCERTAIN_PLACEMENT_MAX_IPSAE
+                 and interface_plddt_mean >= UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT
+                 and contact_pae_median >= UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE
+                 and fraction_low_contacts < UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION)
+    explained = overlap or low_confidence or uncertain or lis_sparse or pdockq2_explained
+    return ScoreReadings(
+        overlap=bool(overlap), low_confidence_interface=bool(low_confidence),
+        uncertain_placement=bool(uncertain),
+        no_pattern=bool(scores_disagree and not explained),
+        scores_disagree=bool(scores_disagree), lis_sparse=bool(lis_sparse),
+        pdockq2_explained=bool(pdockq2_explained),
+        n_backbone_interchain=n_backbone_interchain,
+        fraction_low_contacts=float(fraction_low_contacts), n_contact_pairs=int(n_contact_pairs),
+        contact_pae_median=float(contact_pae_median),
+        interface_plddt_mean=float(interface_plddt_mean), ipsae=float(ipsae),
+    )
+
+
+@dataclass(frozen=True)
+class TopResidue:
+    """
+    The residue whose per-residue value *is* a score (the best row in the best
+    direction), where it sits, and how alone it is.
+
+    Attributes:
+        score_name:          `'ipsae_d0res'` or `'iptm_d0chn'`.
+        value:               The score, i.e. this residue's value.
+        direction:           `'xy'` or `'yx'`, the winning direction.
+        chain:               Chain the residue belongs to (the rows of that direction).
+        partner:             The other chain.
+        index:               Positional index in `chain`.
+        res_id:              `label_seq_id`.
+        res_name:            Three-letter residue code.
+        at_interface:        Has a contact (CB-CB within the contact cutoff).
+        partner_distance:    CB distance to the nearest partner residue, Å.
+        patch_size:          Residues of `chain`, this one included, within
+                             `SCORE_PATCH_TOLERANCE` of `value` in this direction.
+        patch_interface_fraction: Share of the patch that is at the interface.
+        row_fraction_pae_ge_cutoff: Share of this residue's partner row with PAE at
+                             or above `PAE_CUTOFF` (10 Å): what ipTM averages over and
+                             ipSAE leaves out.
+        defined:             `False` when the score is 0, so no residue sets it and
+                             the other fields describe nothing.
+    """
+
+    score_name: str
+    value: float
+    direction: str
+    chain: str
+    partner: str
+    index: int
+    res_id: int
+    res_name: str
+    at_interface: bool
+    partner_distance: float
+    patch_size: int
+    patch_interface_fraction: float
+    row_fraction_pae_ge_cutoff: float
+    defined: bool
+
+
+def top_residue(
+    result: DirectionalPair,
+    contacts: InterfaceContacts,
+    pair: ChainPairPAE,
+    res_ids_x: np.ndarray,
+    res_ids_y: np.ndarray,
+    res_names_x: np.ndarray,
+    res_names_y: np.ndarray,
+    tolerance: float = SCORE_PATCH_TOLERANCE,
+    pae_cutoff: float = PAE_CUTOFF,
+) -> TopResidue:
+    """
+    Which residue sets a per-residue score (`DirectionalPair`: ipSAE_d0res or
+    ipTM_d0chn), whether it is at the interface, and how many residues come
+    close to it. Reads the profiles and argmax the score functions already
+    kept; nothing is recomputed.
+
+    Args:
+        result:      `compute_ipsae(...).d0res` or `compute_iptm_d0chn(...)`.
+        contacts:    The same ordered pair's contacts.
+        pair:        The same ordered pair's PAE quadrants.
+        res_ids_x:   `(nx,)` `label_seq_id` of `chain_x`; likewise `res_ids_y`.
+        res_names_x: `(nx,)` residue codes of `chain_x`; likewise `res_names_y`.
+        tolerance:   Patch tolerance, default `SCORE_PATCH_TOLERANCE`.
+        pae_cutoff:  The PAE cutoff for the row fraction, default 10 Å.
+
+    Returns:
+        A `TopResidue`.
+
+    Example
+    -------
+    Residue B2 has the best value (0.9, direction B→A); B3 is within 0.05 of it;
+    B2 is at the interface, B3 is not:
+
+    >>> f = ResidueProfile('A', 'B', np.array([0.2, 0.5, 0.1]), np.ones(3), np.ones(3), np.ones(3))
+    >>> r = ResidueProfile('B', 'A', np.array([0.3, 0.9, 0.87]), np.ones(3), np.ones(3), np.ones(3))
+    >>> result = DirectionalPair('ipsae_d0res', 'A', 'B', f, r)
+    >>> dist = np.array([[20.0, 6.0, 30.0], [25.0, 7.0, 12.0], [40.0, 35.0, 18.0]])
+    >>> contacts = InterfaceContacts('A', 'B', dist, dist <= 8.0, (dist <= 8.0).any(1),
+    ...                              (dist <= 8.0).any(0), 8.0)
+    >>> z = np.zeros((3, 3), dtype=np.float32)
+    >>> pae = ChainPairPAE('A', 'B', z, np.array([[5, 5, 5], [2, 12, 30], [5, 5, 5]], np.float32), z, z)
+    >>> ids = np.array([1, 2, 3])
+    >>> top = top_residue(result, contacts, pae, ids, ids, np.array(['ALA'] * 3), np.array(['GLY', 'LEU', 'SER']))
+    >>> top.chain, top.res_id, top.res_name, top.direction, top.value
+    ('B', 2, 'LEU', 'yx', 0.9)
+    >>> top.at_interface, top.partner_distance, top.patch_size, top.patch_interface_fraction
+    (True, 6.0, 2, 0.5)
+    >>> round(top.row_fraction_pae_ge_cutoff, 3)
+    0.667
+    """
+    forward = result.winner == _DIRECTION_FORWARD
+    profile = result.winning_profile
+    index = profile.argmax_index
+    value = float(profile.score)
+    if forward:
+        chain, partner, mask = result.chain_x, result.chain_y, contacts.mask_x
+        distances = np.asarray(contacts.dist_matrix)[index, :]
+        pae_row = np.asarray(pair.block_xy)[index, :]
+        res_ids, res_names = res_ids_x, res_names_x
+    else:
+        chain, partner, mask = result.chain_y, result.chain_x, contacts.mask_y
+        distances = np.asarray(contacts.dist_matrix)[:, index]
+        pae_row = np.asarray(pair.block_yx)[index, :]
+        res_ids, res_names = res_ids_y, res_names_y
+    defined = value > 0.0
+    patch = np.asarray(profile.values) >= value - tolerance if defined else np.zeros(len(mask), bool)
+    n_patch = int(patch.sum())
+    return TopResidue(
+        score_name=result.name, value=value,
+        direction=_DIRECTION_FORWARD if forward else _DIRECTION_REVERSE,
+        chain=chain, partner=partner, index=int(index),
+        res_id=int(res_ids[index]), res_name=str(res_names[index]),
+        at_interface=bool(mask[index]), partner_distance=float(distances.min()),
+        patch_size=n_patch,
+        patch_interface_fraction=float(mask[patch].mean()) if n_patch else 0.0,
+        row_fraction_pae_ge_cutoff=float((pae_row >= pae_cutoff).mean()) if pae_row.size else 0.0,
+        defined=bool(defined),
+    )
+
+
+def format_top_residue(
+    top: TopResidue,
+    labels: Optional[Mapping[str, str]] = None,
+    ipsae_value: Optional[float] = None,
+    pae_cutoff: float = PAE_CUTOFF,
+) -> str:
+    """
+    One score's residue-level reading in words. For ipTM, pass `ipsae_value` to
+    say why it is lower than ipSAE.
+
+    >>> top = TopResidue('iptm_d0chn', 0.58, 'xy', 'A', 'B', 40, 41, 'LEU', False, 14.2, 1, 0.0, 0.62, True)
+    >>> print(format_top_residue(top, ipsae_value=0.71))  # doctest: +NORMALIZE_WHITESPACE
+    ipTM_d0chn 0.580 is set by A 41 LEU (A→B), which is not at the interface: its CB is
+    14.2 Å from the nearest residue of B. It stands alone: no other residue comes within
+    0.05 of it. ipTM_d0chn is lower than ipSAE (0.710) because it averages over every
+    residue of B with no PAE cutoff: 62.0% of this residue's row has PAE of 10 Å or more,
+    pairs ipSAE leaves out.
+    """
+    labels = labels or {}
+    name = SCORE_DISPLAY_NAMES.get(top.score_name, top.score_name)
+    if not top.defined:
+        return (f"{name} is 0: no residue has a partner pair with PAE below {pae_cutoff:.0f} Å, "
+                "so no single residue sets it.")
+    chain, partner = labels.get(top.chain, top.chain), labels.get(top.partner, top.partner)
+    where = ("an interface residue" if top.at_interface else
+             f"which is not at the interface: its CB is {top.partner_distance:.1f} Å from the nearest "
+             f"residue of {partner}")
+    text = (f"{name} {top.value:.3f} is set by {chain} {top.res_id} {top.res_name} "
+            f"({top.chain}→{top.partner}), {where}. ")
+    if top.patch_size <= 1:
+        text += f"It stands alone: no other residue comes within {SCORE_PATCH_TOLERANCE:g} of it."
+    else:
+        text += (f"{top.patch_size} residues, this one included, come within {SCORE_PATCH_TOLERANCE:g} "
+                 f"of it; {_percent(top.patch_interface_fraction)} of them are at the interface.")
+    if top.score_name == "iptm_d0chn":
+        share = f"{_percent(top.row_fraction_pae_ge_cutoff)} of this residue's row has PAE of {pae_cutoff:.0f} Å or more"
+        if ipsae_value is not None and top.value < ipsae_value:
+            text += (f" ipTM_d0chn is lower than ipSAE ({ipsae_value:.3f}) because it averages over every "
+                     f"residue of {partner} with no PAE cutoff: {share}, pairs ipSAE leaves out.")
+        else:
+            text += f" ipTM_d0chn averages over every residue of {partner} with no PAE cutoff: {share}."
+    return text
 
 
 def format_localisation_report(
@@ -8017,6 +8441,8 @@ def format_localisation_report(
     clashes: "Optional[ClashCounts]" = None,
     scores: Optional[Mapping[str, float]] = None,
     lis_result: "Optional[LISResult]" = None,
+    readings: "Optional[ScoreReadings]" = None,
+    top_residues: "Optional[Sequence[TopResidue]]" = None,
 ) -> str:
     """
     Section 7.5 as text: the core-versus-rest split, the segments, the driver,
@@ -8036,6 +8462,13 @@ def format_localisation_report(
     `LIS_SPARSE_SUPPORT_FRACTION` of the inter-chain block (`lis_support_is_sparse`):
     LIS leaves out every pair above 12 Å rather than counting it against the
     score, so it can describe a small confident patch, not the interface.
+
+    With `readings` (`score_readings`), the reading opens with whichever of the
+    mechanism readings apply: (a) overlapping chains, (b) a low-confidence
+    interface (merged with the LIS sentence when both apply), (c) uncertain
+    placement; and ends with (d) when the scores disagree and nothing explains
+    it. With `top_residues` (`top_residue` for ipSAE_d0res and ipTM_d0chn), a
+    block before the reading says which residue sets each score.
 
     Example
     -------
@@ -8069,7 +8502,7 @@ def format_localisation_report(
                  f"{loc.n_core_pairs} ({loc.n_core_pairs / n:.0%})")
     lines.append(f"  involving a low-confidence residue:            "
                  f"{loc.n_low_pairs} ({loc.fraction_low:.0%})")
-    overlapping = clashes is not None and clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT
+    overlapping = clashes is not None and clashes.n_backbone_interchain >= OVERLAP_MIN_CLASHES
     if clashes is not None:
         lines.append(f"Clashes between the chains (this notebook's count): {clashes.n_backbone_interchain} backbone and "
                      f"{clashes.n_heavy_interchain} heavy-atom pairs "
@@ -8130,8 +8563,54 @@ def format_localisation_report(
             f"{fp.contact_coverage:.0%} of the {fp.n_contact_measurements} directional contact measurements.")
     lines.append("")
 
+    if top_residues:
+        lines.append("Which residue sets ipSAE and ipTM (each is one residue's value):")
+        ipsae_top = next((t for t in top_residues if t.score_name == "ipsae_d0res"), None)
+        for top in top_residues:
+            lines.append("  " + format_top_residue(
+                top, labels, ipsae_value=None if ipsae_top is None else ipsae_top.value))
+        lines.append("")
+
     lines.append("Reading:")
-    if scores is not None and contacts_inflated_by_overlap(scores, clashes):
+    lis_said = False
+    if readings is not None:
+        if readings.overlap:
+            text = (f"  The chains pass through each other: {readings.n_backbone_interchain} backbone atom "
+                    "pairs between them are closer than atoms can be. pDockQ counts every CB-CB pair within "
+                    "the contact cutoff as a contact, so it counts these as if they were an interface.")
+            if scores is not None and contacts_inflated_by_overlap(scores, clashes):
+                text += (f" That is why pDockQ is green ({scores['pdockq']:.2f}) while ipSAE "
+                         f"({scores['ipsae_d0res']:.2f}) and LIS ({scores['lis']:.2f}) are red: its contact "
+                         "count is inflated by overlapping chains, and it says nothing about this model's "
+                         "interface.")
+            lines.append(text)
+        if readings.low_confidence_interface:
+            text = (f"  Nearly every contact involves a low-confidence residue: "
+                    f"{_percent(readings.fraction_low_contacts)} of the {readings.n_contact_pairs} contact "
+                    f"pairs touch a residue with pLDDT below {loc.plddt_cutoff:.0f}. The scores that average "
+                    "over contacts (pDockQ, pDockQ2) therefore describe a region AlphaFold did not build "
+                    "confidently.")
+            if lis_result is not None and readings.lis_sparse:
+                lis_said = True
+                if lis_result.support_pairs == 0:
+                    text += (f" LIS rests on nothing either: it is 0 because not one of the "
+                             f"{lis_result.n_block_pairs:,} inter-chain pairs has PAE below "
+                             f"{lis_result.lis_cutoff:.0f} Å.")
+                else:
+                    text += (f" LIS rests on little too: it is an average over only the inter-chain pairs "
+                             f"with PAE below {lis_result.lis_cutoff:.0f} Å, {format_lis_support(lis_result)}, "
+                             "so it describes a small confident patch, not this interface.")
+            lines.append(text)
+        if readings.uncertain_placement:
+            lines.append(
+                f"  Both chains are built confidently (mean interface pLDDT "
+                f"{readings.interface_plddt_mean:.0f}; {_percent(readings.fraction_low_contacts)} of "
+                f"contacts touch a residue below pLDDT {loc.plddt_cutoff:.0f}), but AlphaFold is unsure "
+                f"where they sit relative to each other: the median PAE over the contact pairs is "
+                f"{readings.contact_pae_median:.1f} Å. The PAE-based scores (ipSAE, ipTM, LIS, pDockQ2) "
+                f"reflect that uncertainty. pDockQ reads no PAE, so it follows the number of contacts, "
+                f"{readings.n_contact_pairs}.")
+    elif scores is not None and contacts_inflated_by_overlap(scores, clashes):
         lines.append(
             f"  pDockQ is green ({scores['pdockq']:.2f}) while ipSAE ({scores['ipsae_d0res']:.2f}) and "
             f"LIS ({scores['lis']:.2f}) are red, and the chains clash at "
@@ -8171,7 +8650,7 @@ def format_localisation_report(
         lines.append("  pDockQ2 stays below its cutoff on the confident core and without any single "
                      "segment, so no one region explains it: the contacts as a whole carry high PAE, "
                      "or are few.")
-    if lis_result is not None and lis_support_is_sparse(lis_result):
+    if lis_result is not None and lis_support_is_sparse(lis_result) and not lis_said:
         if lis_result.support_pairs == 0:
             lines.append(
                 f"  LIS is 0 because not one of the {lis_result.n_block_pairs:,} inter-chain pairs has PAE below "
@@ -8182,6 +8661,9 @@ def format_localisation_report(
                 f"{lis_result.lis_cutoff:.0f} Å, {format_lis_support(lis_result)}. Every other pair is left out "
                 "rather than counted against it, so LIS describes that small confident patch, not the "
                 "interface as a whole.")
+    if readings is not None and readings.no_pattern:
+        lines.append("  The scores disagree, and no known pattern explains this combination: none of the "
+                     "readings above applies.")
     lines.append(
         "  ipSAE and LIS read confident relative placement across the whole chain pair, and only a "
         "small share of what they read is the interface itself. A high ipSAE says the chains are "
@@ -9656,6 +10138,19 @@ def plot_residue_score_profiles(
         ax.fill_between(x, 0, 1, where=if_mask, alpha=0.12, color=COLOUR_IF,
                         label='Interface region')
         _annotate_peaks(ax, profiles, n_res, res_ids)
+        # The patch: residues within SCORE_PATCH_TOLERANCE of the residue maximum,
+        # one tick row per score along the bottom, so one residue and a broad
+        # plateau read differently (Section 7.5's residue-level reading).
+        for key, y_tick in (('ipsae_d0res', 0.025), ('iptm_d0chn', 0.06)):
+            profile = profiles[key]
+            if profile.score <= 0:
+                continue
+            patch = np.flatnonzero(profile.values >= profile.score - SCORE_PATCH_TOLERANCE)
+            ax.plot(patch, np.full(patch.size, y_tick), linestyle='none', marker='|',
+                    markersize=7, markeredgewidth=1.4, color=SCORE_PROFILE_COLOURS[key], zorder=5)
+        ax.plot([], [], linestyle='none', marker='|', markersize=7, markeredgewidth=1.4,
+                color=PEAK_MARKER_COLOUR,
+                label=f'ticks: within {SCORE_PATCH_TOLERANCE:g} of the residue maximum')
         ax.plot([], [], linestyle='none', marker='*', markersize=11,
                 color=PEAK_MARKER_COLOUR, markeredgecolor='white',
                 markeredgewidth=0.8,
@@ -12963,7 +13458,7 @@ def format_interface_statistics(
         f'{plddt.n_interface}',
     ]
     if clashes is not None:
-        overlap = '  (chains overlap)' if clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT else ''
+        overlap = '  (chains overlap)' if clashes.n_backbone_interchain >= OVERLAP_MIN_CLASHES else ''
         lines += [
             f'  Clashes between chains (ours): {clashes.n_backbone_interchain} backbone, '
             f'{clashes.n_heavy_interchain} heavy-atom, {_disulfide_note(clashes)}{overlap}',
@@ -13060,6 +13555,8 @@ class DimerSession:
     atoms: Any = None
     published_qa: Dict[str, float] = field(default_factory=dict)
     clashes: Any = None
+    readings: Any = None
+    top_residues: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def nx(self) -> int:
@@ -13438,9 +13935,34 @@ def report_localisation(session: DimerSession) -> None:
         session.contacts, session.pair, session.plddt_x, session.plddt_y,
         session.chains[session.chain_x].res_ids, session.chains[session.chain_y].res_ids,
     )
+    top_residues = None
+    if session.scores:
+        lis = session.results['lis']
+        summary = session.summary or summarise_scores(session.scores)
+        session.readings = score_readings(
+            ipsae=session.scores['ipsae_d0res'],
+            n_backbone_interchain=None if session.clashes is None else session.clashes.n_backbone_interchain,
+            fraction_low_contacts=loc.fraction_low,
+            n_contact_pairs=loc.n_contact_pairs,
+            contact_pae_median=contact_pae_median(session.contacts, session.pair),
+            interface_plddt_mean=interface_plddt_stats(session.contacts, session.plddt_x,
+                                                       session.plddt_y).mean_interface
+            if loc.n_contact_pairs else float('nan'),
+            scores_disagree=scores_disagree(summary),
+            lis_sparse=lis_support_is_sparse(lis),
+            pdockq2_explained=localisation_reading(loc) in _EXPLAINING_LOCALISATIONS,
+        )
+        cx, cy = session.chains[session.chain_x], session.chains[session.chain_y]
+        session.top_residues = {
+            result.name: top_residue(result, session.contacts, session.pair,
+                                     cx.res_ids, cy.res_ids, cx.res_names, cy.res_names)
+            for result in (session.results['ipsae'].d0res, session.results['iptm'])
+        }
+        top_residues = list(session.top_residues.values())
     print(format_localisation_report(loc, label_x=session.short_x, label_y=session.short_y,
                                      clashes=session.clashes, scores=session.scores or None,
-                                     lis_result=session.results.get('lis')))
+                                     lis_result=session.results.get('lis'),
+                                     readings=session.readings, top_residues=top_residues))
 
 
 def show_localisation(session: DimerSession) -> None:

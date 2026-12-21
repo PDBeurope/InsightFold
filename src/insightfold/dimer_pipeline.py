@@ -600,8 +600,8 @@ def _clash_payload(session) -> Optional[Dict[str, Any]]:
         "published_n_backbone": _int_or_none(published.get("N_clash_backbone")),
         "published_n_heavy_atom": _int_or_none(published.get("N_clash_heavyAtom")),
         "interchain_residues": [_ranges(clashes.residues_x), _ranges(clashes.residues_y)],
-        "chains_overlap": clashes.n_backbone_interchain > ciu.INTERCHAIN_CLASH_LIMIT,
-        "overlap_limit": ciu.INTERCHAIN_CLASH_LIMIT,
+        "chains_overlap": clashes.n_backbone_interchain >= ciu.OVERLAP_MIN_CLASHES,
+        "overlap_min_clashes": ciu.OVERLAP_MIN_CLASHES,
     }
 
 
@@ -716,16 +716,7 @@ def _localisation_payload(session) -> Dict[str, Any]:
                 "fraction_at_interface": _num(fp.fraction_at_interface),
                 "contact_coverage": _num(fp.contact_coverage)}
 
-    if loc.pdockq2.score >= ciu_pdockq2_cutoff():
-        reading = "pdockq2_passes"
-    elif loc.driver_explains_pdockq2:
-        reading = "one_segment"
-    elif loc.low_confidence_explains_pdockq2:
-        reading = "low_plddt_contacts_spread"
-    elif loc.n_core_pairs == 0:
-        reading = "no_confident_core"
-    else:
-        reading = "not_localised"
+    reading = _ciu().localisation_reading(loc)
     driver = loc.driver
     ciu = _ciu()
     return {
@@ -743,6 +734,45 @@ def _localisation_payload(session) -> Dict[str, Any]:
         "segments": [segment(seg) for seg in sorted(loc.segments, key=lambda seg: -seg.effect)],
         "ipsae_footprint": footprint(loc.ipsae_footprint),
         "lis_footprint": footprint(loc.lis_footprint),
+    }
+
+
+def _top_residue_payload(top) -> Optional[Dict[str, Any]]:
+    """One score's residue-level reading (`ciu.top_residue`) as flat JSON."""
+    if top is None:
+        return None
+    if not top.defined:
+        return {"defined": False, "value": _num(top.value)}
+    return {"defined": True, "value": _num(top.value),
+            "residue": f"{top.chain}:{top.res_id}:{top.res_name}", "chain": top.chain,
+            "res_id": top.res_id, "res_name": top.res_name,
+            "direction": f"{top.chain}->{top.partner}",
+            "at_interface": top.at_interface, "partner_distance": _num(top.partner_distance),
+            "patch_size": top.patch_size, "patch_interface_fraction": _num(top.patch_interface_fraction),
+            "row_fraction_pae_ge10": _num(top.row_fraction_pae_ge_cutoff)}
+
+
+def _readings_payload(session) -> Optional[Dict[str, Any]]:
+    """Section 7.5's score readings (`ciu.score_readings`) and the residue that sets
+    ipSAE and ipTM. Explanations, not verdicts."""
+    r = session.readings
+    if r is None:
+        return None
+    return {
+        "reading_overlap": r.overlap,
+        "reading_low_confidence_interface": r.low_confidence_interface,
+        "reading_uncertain_placement": r.uncertain_placement,
+        "reading_no_pattern": r.no_pattern,
+        "scores_disagree": r.scores_disagree,
+        "lis_sparse_support": r.lis_sparse,
+        "pdockq2_explained": r.pdockq2_explained,
+        "n_backbone_interchain": r.n_backbone_interchain,
+        "fraction_low_plddt_contacts": _num(r.fraction_low_contacts),
+        "n_contact_pairs": r.n_contact_pairs,
+        "contact_pae_median": _num(r.contact_pae_median),
+        "interface_plddt_mean": _num(r.interface_plddt_mean),
+        "ipsae_top": _top_residue_payload(session.top_residues.get("ipsae_d0res")),
+        "iptm_top": _top_residue_payload(session.top_residues.get("iptm_d0chn")),
     }
 
 
@@ -769,7 +799,8 @@ def step_diagnose(model_id: str, cif: Path, pae: Path, out: Path,
         bands=rows, n_green=int(summary.n_green), n_amber=int(summary.n_amber), n_red=int(summary.n_red),
         overall=summary.overall, divergences=list(summary.divergences),
         interface=_interface_payload(session),
-        localisation=_localisation_payload(session))
+        localisation=_localisation_payload(session),
+        readings=_readings_payload(session))
     if report is not None:
         report.write_text(text)
         payload["report"] = report.name
@@ -1145,7 +1176,13 @@ RECORD_COLUMNS = [
     "n_clash_disulfides_excluded_interchain", "chains_overlap", "pdockq_inflated_by_overlap",
     "lis_support_pairs_forward", "lis_support_pairs_reverse", "lis_support_pairs",
     "lis_support_fraction_forward", "lis_support_fraction_reverse", "lis_support_fraction",
-    "lis_sparse_support", "n_green", "max_abs_diff_vs_published",
+    "lis_sparse_support", "reading_overlap", "reading_low_confidence_interface",
+    "reading_uncertain_placement", "reading_no_pattern",
+    "ipsae_top_residue", "ipsae_top_direction", "ipsae_top_at_interface", "ipsae_top_partner_distance",
+    "ipsae_patch_size", "ipsae_patch_interface_fraction",
+    "iptm_top_residue", "iptm_top_direction", "iptm_top_at_interface", "iptm_top_partner_distance",
+    "iptm_patch_size", "iptm_patch_interface_fraction", "iptm_top_row_fraction_pae_ge10",
+    "n_green", "max_abs_diff_vs_published",
     "fraction_low_plddt_pairs", "pdockq2_core", "localisation_reading", "driver_segment",
     "driver_effect", "driver_mean_plddt", "driver_mean_contact_pae",
     "pdb_id", "native_chains", "dockq", "dockq_class", "fnat", "irmsd", "lrmsd",
@@ -1209,6 +1246,23 @@ def step_collate(directory: Path) -> Dict[str, Any]:
                           pdockq2_core=loc["pdockq2_core"], localisation_reading=loc["reading"],
                           pdockq_inflated_by_overlap=loc.get("pdockq_inflated_by_overlap"),
                           lis_sparse_support=loc.get("lis_sparse_support"))
+        readings = ok["diagnose"].get("readings")
+        if readings:
+            record.update({k: readings[k] for k in ("reading_overlap", "reading_low_confidence_interface",
+                                                    "reading_uncertain_placement", "reading_no_pattern")})
+            if record.get("contact_pae_median") is None:
+                record["contact_pae_median"] = readings["contact_pae_median"]
+            for prefix in ("ipsae", "iptm"):
+                top = readings.get(f"{prefix}_top") or {}
+                if top.get("defined"):
+                    record.update({f"{prefix}_top_residue": top["residue"],
+                                   f"{prefix}_top_direction": top["direction"],
+                                   f"{prefix}_top_at_interface": top["at_interface"],
+                                   f"{prefix}_top_partner_distance": top["partner_distance"],
+                                   f"{prefix}_patch_size": top["patch_size"],
+                                   f"{prefix}_patch_interface_fraction": top["patch_interface_fraction"]})
+                    if prefix == "iptm":
+                        record["iptm_top_row_fraction_pae_ge10"] = top["row_fraction_pae_ge10"]
             if loc["driver"]:
                 d = loc["driver"]
                 record.update(driver_segment=f"{d['chain']}:{d['residues']}", driver_effect=d["effect"],
