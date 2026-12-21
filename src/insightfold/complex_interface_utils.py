@@ -114,6 +114,7 @@ import html as _html
 import importlib
 import json
 import math
+import re
 import subprocess
 import sys
 import textwrap
@@ -187,6 +188,18 @@ __all__ = [
     # interface detection
     "InterfaceContacts",
     "detect_interface",
+    # steric clashes (AFDB's N_clash_backbone / N_clash_heavyAtom)
+    "CLASH_VDW_RADII",
+    "CLASH_VDW_SCALE",
+    "CLASH_MIN_SEQ_SEPARATION",
+    "CLASH_BACKBONE_ATOMS",
+    "ChainAtoms",
+    "extract_heavy_atoms",
+    "parse_heavy_atoms",
+    "ClashCounts",
+    "count_clashes",
+    "parse_global_qa_metrics",
+    "format_clash_report",
     # scoring primitives
     "d0_scalar",
     "d0_array",
@@ -231,6 +244,7 @@ __all__ = [
     "AFDB_RELEASE_SCALE",
     "AFDBHighConfidence",
     "afdb_high_confidence",
+    "INTERCHAIN_CLASH_LIMIT",
     # Section 7: one summary object for the table and the prose (R080)
     "BAND_COLOUR_HEX",
     "SCORE_DESCRIPTIONS",
@@ -3662,6 +3676,541 @@ def detect_interface(
 
 
 # ---------------------------------------------------------------------------
+# Steric clashes
+# ---------------------------------------------------------------------------
+# AlphaFold DB publishes two clash counts for every predicted dimer,
+# `N_clash_backbone` and `N_clash_heavyAtom` (in the mmCIF's
+# `_ma_qa_metric_global`, in the search API as
+# `complexPredictionAccuracy_N_clash_*`, and in the FTP metadata CSVs). No AFDB
+# source states how they are defined: the FTP README says only "Number of
+# backbone atom clashes in the complex", and the preprint names the tool
+# (`torch_cluster.radius_graph`) but no cutoff. The definition transcribed here
+# was recovered empirically and reproduces 38 of 39 published values exactly;
+# the evidence, the validation table and what remains unresolved are in
+# `specs/homodimer_diagnostic/clash-reference.md`. Edit that document first.
+#
+# **The published counts are whole-model counts, not inter-chain counts.** On
+# released dimers most clashes are within one chain. `ClashCounts` therefore
+# carries the inter-chain part separately: that part, not the total, is what says
+# two chains pass through each other, which is the failure that inflates pDockQ.
+#
+# **A separate atom parse, so the scores are untouched.** Everything else in this
+# module reads one CB (CA for glycine) per residue through `extract_chain_coords`,
+# and that function is not changed. Clashes need every heavy atom, so
+# `extract_heavy_atoms` reads the same tokenised `_atom_site` records a second
+# time into its own `ChainAtoms`; nothing that feeds a score reads it.
+
+CLASH_VDW_RADII: Dict[str, float] = {"C": 1.70, "N": 1.55, "O": 1.52, "S": 1.80, "SE": 1.90}
+"""Bondi (1964) van der Waals radii, Angstrom, by element. AFDB models contain
+only C, N, O and S; Se is carried for local selenomethionine files. Any other
+element is refused by `count_clashes` rather than given a guessed radius."""
+
+CLASH_VDW_SCALE: float = 0.6
+"""A pair clashes when its distance is below this fraction of the sum of the two
+radii: 2.04 Å for C-C, 1.82 Å for O-O. The value reproduces AFDB's published
+counts; 0.595 and 0.605 do not (clash-reference.md §3)."""
+
+CLASH_MIN_SEQ_SEPARATION: int = 3
+"""Within one chain, only atoms of residues at least this many apart in
+`label_seq_id` can clash, so bonded and near-bonded neighbours never count.
+Atoms in different chains always can."""
+
+CLASH_BACKBONE_ATOMS: Tuple[str, ...] = ("N", "CA", "C", "O")
+"""`N_clash_backbone` counts pairs where both atoms are one of these."""
+
+_CLASH_BLOCK: int = 256
+"""Atoms per block in the pair search. Blocks follow file order, so each covers a
+few consecutive residues and has a compact bounding box."""
+
+
+@dataclass(eq=False)
+class ChainAtoms:
+    """
+    One chain's heavy atoms, for clash counting only. Parallel arrays, one entry
+    per atom, in residue order.
+
+    Attributes:
+        chain_id:   `label_asym_id`.
+        coords:     `(N, 3)` float64, Angstrom.
+        atom_names: `(N,)` str, `label_atom_id`.
+        elements:   `(N,)` str, upper-case element symbol.
+        res_ids:    `(N,)` int32, `label_seq_id`.
+        res_names:  `(N,)` str, three-letter residue code.
+    """
+
+    chain_id: str
+    coords: np.ndarray
+    atom_names: np.ndarray
+    elements: np.ndarray
+    res_ids: np.ndarray
+    res_names: np.ndarray
+
+    @property
+    def n_atoms(self) -> int:
+        return int(self.coords.shape[0])
+
+    @property
+    def is_backbone(self) -> np.ndarray:
+        """`(N,)` bool, atom is one of `CLASH_BACKBONE_ATOMS`."""
+        return np.isin(self.atom_names, CLASH_BACKBONE_ATOMS)
+
+
+def extract_heavy_atoms(
+    records: List[List[str]],
+    col_idx: Dict[str, int],
+) -> Dict[str, ChainAtoms]:
+    """
+    Every heavy atom of every chain, from tokenised `_atom_site` records.
+
+    A separate reading of the records `extract_chain_coords` reads, so adding it
+    changes no score: the CB/CA parse that feeds the interface and all seven
+    values is untouched. Filtering matches `extract_chain_coords` (`ATOM` only,
+    model 1, numeric `label_seq_id`), plus: hydrogens are dropped, and where an
+    atom has alternate locations only the first is kept. The element comes from
+    `type_symbol`, or from the atom name's first letter when that column is absent.
+
+    Args:
+        records: From `parse_mmcif_atoms`.
+        col_idx: From `parse_mmcif_atoms`.
+
+    Returns:
+        `{chain_id: ChainAtoms}`.
+
+    Raises:
+        ValueError: If a required `_atom_site` column is missing.
+
+    Example
+    -------
+    >>> cif = '''loop_
+    ... _atom_site.group_PDB
+    ... _atom_site.type_symbol
+    ... _atom_site.label_atom_id
+    ... _atom_site.label_asym_id
+    ... _atom_site.label_seq_id
+    ... _atom_site.label_comp_id
+    ... _atom_site.Cartn_x
+    ... _atom_site.Cartn_y
+    ... _atom_site.Cartn_z
+    ... ATOM N N A 1 GLY 0.0 0.0 0.0
+    ... ATOM C CA A 1 GLY 1.5 0.0 0.0
+    ... ATOM H H A 1 GLY 0.0 1.0 0.0
+    ... HETATM O O A 2 HOH 9.0 0.0 0.0
+    ... '''
+    >>> atoms = extract_heavy_atoms(*parse_mmcif_atoms(cif))
+    >>> atoms['A'].atom_names.tolist(), atoms['A'].elements.tolist()
+    (['N', 'CA'], ['N', 'C'])
+    """
+    required = ("group_pdb", "label_atom_id", "label_asym_id", "label_seq_id",
+                "label_comp_id", "cartn_x", "cartn_y", "cartn_z")
+    missing = [name for name in required if name not in col_idx]
+    if missing:
+        raise ValueError("mmCIF _atom_site loop is missing required column(s): " + ", ".join(missing))
+    ix = {name: col_idx[name] for name in required}
+    ix_element = col_idx.get("type_symbol")
+    ix_model = col_idx.get("pdbx_pdb_model_num")
+    ix_alt = col_idx.get("label_alt_id")
+
+    per_chain: Dict[str, List[Tuple[int, str, str, str, float, float, float]]] = {}
+    seen: set = set()
+    for tokens in records:
+        if tokens[ix["group_pdb"]] != "ATOM":
+            continue
+        if ix_model is not None and tokens[ix_model] != "1":
+            continue
+        seq_token = tokens[ix["label_seq_id"]]
+        if seq_token in (".", "?") or not seq_token.lstrip("-").isdigit():
+            continue
+        name = tokens[ix["label_atom_id"]].strip('"')
+        element = (tokens[ix_element] if ix_element is not None else name.lstrip("0123456789")[:1]).upper()
+        if element in ("H", "D"):
+            continue
+        chain_id = tokens[ix["label_asym_id"]]
+        key = (chain_id, seq_token, name)
+        if ix_alt is not None and key in seen:   # an alternate location of an atom already read
+            continue
+        seen.add(key)
+        try:
+            xyz = (float(tokens[ix["cartn_x"]]), float(tokens[ix["cartn_y"]]), float(tokens[ix["cartn_z"]]))
+        except ValueError:
+            continue
+        per_chain.setdefault(chain_id, []).append(
+            (int(seq_token), name, element, tokens[ix["label_comp_id"]], *xyz))
+
+    chains: Dict[str, ChainAtoms] = {}
+    for chain_id, rows in per_chain.items():
+        rows.sort(key=lambda row: row[0])   # stable: file order within a residue
+        chains[chain_id] = ChainAtoms(
+            chain_id=chain_id,
+            coords=np.array([row[4:7] for row in rows], dtype=np.float64).reshape(-1, 3),
+            atom_names=np.array([row[1] for row in rows]),
+            elements=np.array([row[2] for row in rows]),
+            res_ids=np.array([row[0] for row in rows], dtype=np.int32),
+            res_names=np.array([row[3] for row in rows]),
+        )
+    return chains
+
+
+def parse_heavy_atoms(cif_text: str) -> Dict[str, ChainAtoms]:
+    """`parse_mmcif_atoms` then `extract_heavy_atoms`."""
+    return extract_heavy_atoms(*parse_mmcif_atoms(cif_text))
+
+
+def _close_atom_pairs(coords: np.ndarray, cutoff: float,
+                      block: int = _CLASH_BLOCK) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Every pair `i < j` closer than `cutoff`, as `(i, j, distance)`.
+
+    Atoms are cut into blocks in their given order and only blocks whose bounding
+    boxes come within `cutoff` of each other are compared atom by atom, so memory
+    stays at one `block x block` distance matrix whatever the model size.
+
+    >>> xyz = np.array([[0.0, 0, 0], [1.0, 0, 0], [5.0, 0, 0], [5.5, 0, 0]])
+    >>> i, j, d = _close_atom_pairs(xyz, 1.2, block=2)
+    >>> i.tolist(), j.tolist(), d.tolist()
+    ([0, 2], [1, 3], [1.0, 0.5])
+    """
+    n = len(coords)
+    empty = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), np.zeros(0))
+    if n < 2:
+        return empty
+    starts = np.arange(0, n, block)
+    low = np.array([coords[s:s + block].min(axis=0) for s in starts])
+    high = np.array([coords[s:s + block].max(axis=0) for s in starts])
+    gap = np.maximum(0.0, np.maximum(low[:, None, :] - high[None, :, :],
+                                     low[None, :, :] - high[:, None, :]))
+    near = np.triu((gap ** 2).sum(axis=-1) < cutoff ** 2)
+    found_i, found_j, found_d = [], [], []
+    for a, b in zip(*np.nonzero(near)):
+        xa = coords[starts[a]:starts[a] + block]
+        xb = coords[starts[b]:starts[b] + block]
+        dist = np.sqrt(((xa[:, None, :] - xb[None, :, :]) ** 2).sum(axis=-1))
+        hit = dist < cutoff
+        if a == b:
+            hit &= np.triu(np.ones_like(hit), k=1)
+        ii, jj = np.nonzero(hit)
+        found_i.append(ii + starts[a])
+        found_j.append(jj + starts[b])
+        found_d.append(dist[ii, jj])
+    if not found_i:
+        return empty
+    return np.concatenate(found_i), np.concatenate(found_j), np.concatenate(found_d)
+
+
+@dataclass(frozen=True, eq=False)
+class ClashCounts:
+    """
+    Steric clashes of a model, AFDB's definition, with the inter-chain part of one
+    chain pair broken out.
+
+    Attributes:
+        chain_x, chain_y:      The chain pair the inter-chain counts refer to.
+        n_backbone:            Backbone clashes in the whole model: AFDB's
+                               `N_clash_backbone`.
+        n_heavy:               Heavy-atom clashes in the whole model: AFDB's
+                               `N_clash_heavyAtom`. Includes the backbone ones.
+        n_backbone_interchain: Backbone clashes between `chain_x` and `chain_y`.
+        n_heavy_interchain:    Heavy-atom clashes between them.
+        residues_x:            `label_seq_id` of the `chain_x` residues with an atom
+                               in an inter-chain heavy-atom clash, sorted, unique.
+        residues_y:            The same for `chain_y`.
+    """
+
+    chain_x: str
+    chain_y: str
+    n_backbone: int
+    n_heavy: int
+    n_backbone_interchain: int
+    n_heavy_interchain: int
+    residues_x: np.ndarray
+    residues_y: np.ndarray
+
+    @property
+    def n_backbone_intrachain(self) -> int:
+        """Backbone clashes that are not between `chain_x` and `chain_y`; on a
+        dimer, the clashes within each chain."""
+        return self.n_backbone - self.n_backbone_interchain
+
+    @property
+    def n_heavy_intrachain(self) -> int:
+        """Heavy-atom clashes that are not between `chain_x` and `chain_y`."""
+        return self.n_heavy - self.n_heavy_interchain
+
+
+def count_clashes(
+    atoms: Mapping[str, ChainAtoms],
+    chain_x: str,
+    chain_y: str,
+    scale: float = CLASH_VDW_SCALE,
+    min_separation: int = CLASH_MIN_SEQ_SEPARATION,
+    radii: Mapping[str, float] = CLASH_VDW_RADII,
+) -> ClashCounts:
+    """
+    Count steric clashes the way AlphaFold DB's `N_clash_backbone` and
+    `N_clash_heavyAtom` count them, and break out one chain pair's share.
+
+    An atom pair clashes when `distance < scale * (r_a + r_b)` (Bondi radii), the
+    two atoms are in different chains or at least `min_separation` residues apart
+    in one chain, and they are not two cysteine SG atoms (a disulfide is a bond,
+    not a clash). Each pair counts once. Backbone counts restrict both atoms to
+    N, CA, C, O. The totals cover every chain in `atoms`, as AFDB's do; the
+    inter-chain counts cover only `chain_x` against `chain_y`.
+
+    The definition is recovered, not published: see
+    `specs/homodimer_diagnostic/clash-reference.md` for the evidence and a
+    validation against 39 published values (38 exact, one off by one heavy-atom
+    clash from coordinate rounding).
+
+    Args:
+        atoms:          From `parse_heavy_atoms`.
+        chain_x:        First chain of the pair.
+        chain_y:        Second chain of the pair.
+        scale:          Fraction of the radius sum, default 0.6.
+        min_separation: Intra-chain residue separation, default 3.
+        radii:          van der Waals radii by element.
+
+    Returns:
+        A `ClashCounts`.
+
+    Raises:
+        KeyError:   If `chain_x` or `chain_y` is not in `atoms`.
+        ValueError: If an atom's element has no radius in `radii`.
+
+    Example
+    -------
+    A1 O and A4 C are 1.5 Å apart, three residues apart in one chain: an
+    intra-chain backbone clash. A1 CA and B1 N are 1.5 Å apart: an inter-chain
+    backbone clash. A1 CB and B1 CG are 1.9 Å apart: an inter-chain clash that
+    is not backbone. A1 CA and A2 CA are 1.0 Å apart but adjacent residues, and the
+    two SG atoms are a disulfide, so neither counts.
+
+    >>> cif = '''loop_
+    ... _atom_site.group_PDB
+    ... _atom_site.type_symbol
+    ... _atom_site.label_atom_id
+    ... _atom_site.label_asym_id
+    ... _atom_site.label_seq_id
+    ... _atom_site.label_comp_id
+    ... _atom_site.Cartn_x
+    ... _atom_site.Cartn_y
+    ... _atom_site.Cartn_z
+    ... ATOM N N A 1 ALA 0.0 0.0 0.0
+    ... ATOM C CA A 1 ALA 10.0 0.0 0.0
+    ... ATOM O O A 1 ALA 20.0 0.0 0.0
+    ... ATOM C CB A 1 ALA 30.0 0.0 0.0
+    ... ATOM C CA A 2 ALA 10.0 0.0 1.0
+    ... ATOM C C A 4 ALA 20.0 1.5 0.0
+    ... ATOM S SG A 10 CYS 50.0 0.0 0.0
+    ... ATOM S SG A 20 CYS 50.0 2.05 0.0
+    ... ATOM N N B 1 LEU 10.0 0.0 -1.5
+    ... ATOM C CG B 1 LEU 30.0 0.0 1.9
+    ... '''
+    >>> clashes = count_clashes(parse_heavy_atoms(cif), 'A', 'B')
+    >>> clashes.n_backbone, clashes.n_heavy
+    (2, 3)
+    >>> clashes.n_backbone_interchain, clashes.n_heavy_interchain
+    (1, 2)
+    >>> clashes.n_backbone_intrachain, clashes.n_heavy_intrachain
+    (1, 1)
+    >>> clashes.residues_x.tolist(), clashes.residues_y.tolist()
+    ([1], [1])
+    """
+    for chain in (chain_x, chain_y):
+        if chain not in atoms:
+            raise KeyError(f"Chain {chain!r} has no atoms; chains present: {sorted(atoms)}.")
+    order = sorted(atoms)
+    coords = np.vstack([atoms[c].coords for c in order])
+    chain_of = np.concatenate([np.full(atoms[c].n_atoms, k) for k, c in enumerate(order)])
+    res_ids = np.concatenate([atoms[c].res_ids for c in order]).astype(np.int64)
+    names = np.concatenate([atoms[c].atom_names for c in order])
+    res_names = np.concatenate([atoms[c].res_names for c in order])
+    elements = np.concatenate([atoms[c].elements for c in order])
+    backbone = np.isin(names, CLASH_BACKBONE_ATOMS)
+
+    unknown = sorted(set(elements.tolist()) - set(radii))
+    if unknown:
+        raise ValueError(f"No van der Waals radius for element(s) {unknown}; "
+                         f"known: {sorted(radii)}.")
+    radius = np.array([radii[e] for e in elements], dtype=np.float64)
+    i, j, dist = _close_atom_pairs(coords, scale * 2.0 * float(radius.max(initial=0.0)))
+
+    same_chain = chain_of[i] == chain_of[j]
+    allowed = ~same_chain | (np.abs(res_ids[i] - res_ids[j]) >= min_separation)
+    disulfide = ((names[i] == "SG") & (names[j] == "SG")
+                 & (res_names[i] == "CYS") & (res_names[j] == "CYS"))
+    clash = allowed & ~disulfide & (dist < scale * (radius[i] + radius[j]))
+    both_backbone = backbone[i] & backbone[j]
+
+    kx, ky = order.index(chain_x), order.index(chain_y)
+    pair = (((chain_of[i] == kx) & (chain_of[j] == ky))
+            | ((chain_of[i] == ky) & (chain_of[j] == kx)))
+    inter = clash & pair
+    ends = np.concatenate([i[inter], j[inter]])
+    return ClashCounts(
+        chain_x=chain_x, chain_y=chain_y,
+        n_backbone=int((clash & both_backbone).sum()),
+        n_heavy=int(clash.sum()),
+        n_backbone_interchain=int((inter & both_backbone).sum()),
+        n_heavy_interchain=int(inter.sum()),
+        residues_x=np.unique(res_ids[ends[chain_of[ends] == kx]]).astype(np.int32),
+        residues_y=np.unique(res_ids[ends[chain_of[ends] == ky]]).astype(np.int32),
+    )
+
+
+def _cif_loop(cif_text: str, category: str) -> Tuple[List[str], List[List[str]]]:
+    """Tags and rows of the `loop_` whose first tag is in `category`, e.g.
+    `'_ma_qa_metric'`. Quoted values keep their content without the quotes.
+    Returns `([], [])` when there is no such loop."""
+    lines = cif_text.splitlines()
+    prefix = category.lower() + "."
+    for start, line in enumerate(lines):
+        if line.strip().lower() != "loop_":
+            continue
+        cursor, tags = start + 1, []
+        while cursor < len(lines) and lines[cursor].strip().startswith("_"):
+            tags.append(lines[cursor].strip())
+            cursor += 1
+        if not tags or not tags[0].lower().startswith(prefix):
+            continue
+        rows: List[List[str]] = []
+        token = re.compile(r"'[^']*'|\"[^\"]*\"|\S+")
+        while cursor < len(lines):
+            stripped = lines[cursor].strip()
+            if stripped.startswith(("#", "_", "loop_", "data_")):
+                break
+            if stripped:
+                values = [t[1:-1] if t[:1] in "'\"" and t[-1:] == t[:1] else t
+                          for t in token.findall(stripped)]
+                if len(values) == len(tags):
+                    rows.append(values)
+            cursor += 1
+        return tags, rows
+    return [], []
+
+
+def parse_global_qa_metrics(cif_text: str) -> Dict[str, float]:
+    """
+    The global quality metrics an AFDB mmCIF carries, by name: the values in
+    `_ma_qa_metric_global`, named through `_ma_qa_metric`. This is where AFDB
+    stores `N_clash_backbone`, `N_clash_heavyAtom` and its IPSAE-derived scores,
+    in API and FTP files alike. Returns `{}` for a file with neither loop.
+
+    Example
+    -------
+    >>> cif = '''loop_
+    ... _ma_qa_metric.id
+    ... _ma_qa_metric.name
+    ... _ma_qa_metric.type
+    ... _ma_qa_metric.mode
+    ... _ma_qa_metric.software_group_id
+    ... 1 pLDDT pLDDT global 1
+    ... 2 pLDDT pLDDT local 1
+    ... 33 'N_clash_backbone' other global 1
+    ...
+    ... loop_
+    ... _ma_qa_metric_global.ordinal_id
+    ... _ma_qa_metric_global.model_id
+    ... _ma_qa_metric_global.metric_id
+    ... _ma_qa_metric_global.metric_value
+    ... 1 1 1 95.69
+    ... 32 1 33 0
+    ... '''
+    >>> parse_global_qa_metrics(cif)
+    {'pLDDT': 95.69, 'N_clash_backbone': 0.0}
+    """
+    tags, rows = _cif_loop(cif_text, "_ma_qa_metric")
+    lower = [t.lower() for t in tags]
+    names: Dict[str, str] = {}
+    if rows and all(f"_ma_qa_metric.{t}" in lower for t in ("id", "name", "mode")):
+        i_id, i_name, i_mode = (lower.index(f"_ma_qa_metric.{t}") for t in ("id", "name", "mode"))
+        names = {row[i_id]: row[i_name] for row in rows if row[i_mode] == "global"}
+    tags, rows = _cif_loop(cif_text, "_ma_qa_metric_global")
+    lower = [t.lower() for t in tags]
+    values: Dict[str, float] = {}
+    if rows and "_ma_qa_metric_global.metric_id" in lower and "_ma_qa_metric_global.metric_value" in lower:
+        i_metric = lower.index("_ma_qa_metric_global.metric_id")
+        i_value = lower.index("_ma_qa_metric_global.metric_value")
+        for row in rows:
+            if row[i_metric] in names:
+                try:
+                    values[names[row[i_metric]]] = float(row[i_value])
+                except ValueError:
+                    pass
+    return values
+
+
+def format_clash_report(
+    clashes: ClashCounts,
+    label_x: "Optional[str | ChainLabel]" = None,
+    label_y: "Optional[str | ChainLabel]" = None,
+    published: Optional[Mapping[str, float]] = None,
+    res_ids_x: Optional[np.ndarray] = None,
+    res_ids_y: Optional[np.ndarray] = None,
+) -> str:
+    """
+    The clash table for Section 2: between the chains, within them, and the
+    whole-model totals AFDB publishes, with AFDB's own figures beside them when
+    the mmCIF carries them.
+
+    Args:
+        clashes:   `count_clashes` result.
+        label_x:   Display name for `chain_x`.
+        label_y:   Display name for `chain_y`.
+        published: `parse_global_qa_metrics` result, or `None`.
+        res_ids_x: Optional `(nx,)` residue numbers of `chain_x`; with them the
+                   share of each chain's residues in an inter-chain clash is given.
+        res_ids_y: The same for `chain_y`.
+
+    Returns:
+        A block of text. Ends with a statement that the chains overlap when the
+        inter-chain backbone count is above `INTERCHAIN_CLASH_LIMIT`.
+
+    Example
+    -------
+    >>> c = ClashCounts('A', 'B', 851, 3537, 851, 3533, np.arange(1, 121), np.arange(1, 119))
+    >>> print(format_clash_report(c, 'A', 'B', {'N_clash_backbone': 851.0, 'N_clash_heavyAtom': 3537.0}))
+    ... # doctest: +NORMALIZE_WHITESPACE
+    Steric clashes (atom pairs closer than 0.6 x the sum of their van der Waals radii):
+                               backbone  heavy-atom
+      between the chains            851        3533
+      within a chain                  0           4
+      whole model                   851        3537
+      published by AFDB             851        3537   (agrees)
+    Residues in an inter-chain clash: A 120, B 118
+    The chains overlap: 851 backbone atom pairs between them are closer than atoms can be.
+    pDockQ counts every CB-CB pair within the contact cutoff, so overlapping chains add
+    contacts that are not an interface.
+    """
+    name_x = _chain_label(clashes.chain_x, label_x)
+    name_y = _chain_label(clashes.chain_y, label_y)
+    lines = [f"Steric clashes (atom pairs closer than {CLASH_VDW_SCALE:g} x the sum of their "
+             f"van der Waals radii):",
+             f"  {'':24s}{'backbone':>10s}{'heavy-atom':>12s}",
+             f"  {'between the chains':24s}{clashes.n_backbone_interchain:>10d}{clashes.n_heavy_interchain:>12d}",
+             f"  {'within a chain':24s}{clashes.n_backbone_intrachain:>10d}{clashes.n_heavy_intrachain:>12d}",
+             f"  {'whole model':24s}{clashes.n_backbone:>10d}{clashes.n_heavy:>12d}"]
+    published = published or {}
+    if "N_clash_backbone" in published and "N_clash_heavyAtom" in published:
+        pb, ph = int(round(published["N_clash_backbone"])), int(round(published["N_clash_heavyAtom"]))
+        diff = max(abs(pb - clashes.n_backbone), abs(ph - clashes.n_heavy))
+        verdict = ("agrees" if diff == 0 else
+                   f"differs by {diff}, within what 3-decimal coordinates can move" if diff <= 2 else
+                   f"differs by {diff}")
+        lines.append(f"  {'published by AFDB':24s}{pb:>10d}{ph:>12d}   ({verdict})")
+    shares = []
+    for name, residues, res_ids in ((name_x, clashes.residues_x, res_ids_x),
+                                    (name_y, clashes.residues_y, res_ids_y)):
+        share = f" of {len(res_ids)} ({100 * len(residues) / len(res_ids):.0f}%)" if res_ids is not None and len(res_ids) else ""
+        shares.append(f"{name} {len(residues)}{share}")
+    lines.append("Residues in an inter-chain clash: " + ", ".join(shares))
+    if clashes.n_backbone_interchain > INTERCHAIN_CLASH_LIMIT:
+        lines.append(f"The chains overlap: {clashes.n_backbone_interchain} backbone atom pairs between "
+                     "them are closer than atoms can be.")
+        lines.append("pDockQ counts every CB-CB pair within the contact cutoff, so overlapping chains add")
+        lines.append("contacts that are not an interface.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Scoring primitives
 # ---------------------------------------------------------------------------
 # Implemented now: every score below depends on these, so they cannot wait for
@@ -6067,6 +6616,16 @@ def afdb_high_confidence(ipsae_d0res: float, pdockq2: float) -> AFDBHighConfiden
         failed=failed,
         reason=reason,
     )
+
+
+INTERCHAIN_CLASH_LIMIT: int = 10
+"""Backbone clashes **between the two chains** above which the chains are said to
+overlap (`threshold-reference.md` §9). HEURISTIC: 10 is the whole-model
+`clash_backbone` limit of an earlier AFDB manuscript version, which the v2
+preprint dropped; here it is applied to the inter-chain part only, because AFDB's
+whole-model count is mostly within-chain clashes that say nothing about the
+interface. Not a confidence score: it has no traffic light and is not in
+`THRESHOLDS`."""
 
 
 # ---------------------------------------------------------------------------

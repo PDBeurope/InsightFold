@@ -620,6 +620,43 @@ predict pose accuracy. A model can legitimately be green on LIS and red on pDock
 
 ---
 
+## 9. Inter-chain backbone clashes: when the chains overlap
+
+Not a confidence score and not one of the seven values: it has no traffic light and is not in
+`THRESHOLDS`. It decides one sentence of the notebook's reading (Section 2 and Section 7.5):
+whether the two chains pass through each other, so that pDockQ's contact count is inflated.
+
+| Constant | Value | Applied to | Provenance |
+|---|---|---|---|
+| `INTERCHAIN_CLASH_LIMIT` | **10** | backbone clashes *between the two chains*, overlap when `>` | **HEURISTIC**, borrowing AFDB's earlier number |
+
+The clash definition itself (what counts as one clash) is in `clash-reference.md`.
+
+**Where 10 comes from.** An earlier version of the AFDB manuscript (the NVIDIA-hosted
+`afdb.pdf`) filtered releases on `clash_backbone <= 10`, applied to the whole-model count. The
+v2 preprint dropped that term from its release rule: as measured 2026-12-21, 57,435 released
+dimers have more than 10 backbone clashes. So 10 is not a current AFDB threshold, and `CLAUDE.md`
+and the fixture manifest were wrong to call it "AFDB's release limit".
+
+**Why it is applied to the inter-chain part only.** AFDB's counts are whole-model counts, and on
+released dimers almost all clashes are within one chain: of 10 released dimers with 39 to 425
+backbone clashes, 9 have no inter-chain backbone clash and the tenth has 5. A within-chain clash
+says nothing about the interface. The pDockQ failure is chains occupying the same space, which
+only the inter-chain part measures; on `AF-0000000065809625` (pDockQ 0.742, ipSAE and LIS 0) all
+851 backbone clashes are between the chains.
+
+**Why it is a judgement call.** No publication sets a limit on inter-chain clashes. 10 separates
+the two groups above by more than an order of magnitude in both directions, but that is
+20 models, not a calibration. Present it as this notebook's own line.
+
+**What the flag means.** Above 10, the report says the chains overlap and that pDockQ counts
+those contacts. When in addition pDockQ is green while ipSAE_d0res and LIS are red, Section 7.5
+says pDockQ's contact count is inflated by overlapping chains. Across AFDB's 17 M homodimers the
+most extreme high-pDockQ, near-zero-ipSAE cases all carry backbone clashes (median 749, reported
+by the user who commissioned this work, not re-measured here).
+
+---
+
 ## Citation policy — metric vs threshold
 
 Decided with the user 2026-09-08. **Separate the metric from the threshold, and credit both.**
