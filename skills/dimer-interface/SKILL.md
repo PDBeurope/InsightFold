@@ -23,7 +23,7 @@ python scripts/dimerdx.py interface <dir>
   - `n_backbone_intrachain`, `n_heavy_atom_intrachain`: of those, the pairs within one chain.
   - `published_n_backbone`, `published_n_heavy_atom`: AFDB's own values from the mmCIF, or `null` when the file carries none.
   - `interchain_residues`: residue ranges per chain with an atom in a between-chain clash.
-  - `chains_overlap`: `n_backbone_interchain > overlap_limit` (10).
+  - `chains_overlap`: `n_backbone_interchain >= overlap_min_clashes` (10, provisional).
 
 ## Things to know
 - CB is used, CA for glycine. This is the definition pDockQ and pDockQ2 use, so the contact count here is the one in those scores.
@@ -33,7 +33,7 @@ python scripts/dimerdx.py interface <dir>
 - The whole-model counts follow the AFDB Integration Kit (PDBeurope/AFDB-Integration-Kit, commit 03549af), the code AFDB ran, and reproduce all 46 published values checked on 23 dimers (`specs/homodimer_diagnostic/clash-reference.md`). The toolkit keeps at most 128 neighbours per atom in its search, so on a very densely packed model `published_*` could in principle be lower than ours; no validation model showed it.
 - The between-chain counts are **this project's definition, not AFDB's**: every between-chain pair that passes the distance rule, with no sequence-separation filter. AFDB's rules leave out the few pairs where one chain ends and the next begins; ours keep them.
 - **Sulfur differs on purpose.** AFDB's heavy-atom count sets aside any two sulfur atoms within 2.5 A, so it can never contain a sulfur-sulfur clash (AF-0000000066040060 has a CYS SG to MET SD overlap at 0.655 A that it does not count). The backbone count is unaffected. Our between-chain count sets aside only true disulfide geometry (both CYS SG, 1.8-2.5 A).
-- `overlap_limit` (10) is this project's own line, not an AFDB threshold. AFDB does **not** filter releases on clashes: tens of thousands of released dimers have more than 10.
+- `overlap_min_clashes` (10) is this project's own provisional line, not an AFDB threshold. AFDB does **not** filter releases on clashes: tens of thousands of released dimers have more than 10.
 
 ## Running it
 Runs anywhere `python scripts/dimerdx.py --help` works. See `scripts/dimerdx.py` for how it finds the code.

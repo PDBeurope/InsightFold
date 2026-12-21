@@ -22,11 +22,21 @@ python scripts/dimerdx.py diagnose <dir>      # writes diagnosis.json and report
 - `reading`: `pdockq2_passes`, `one_segment` (the driver alone explains the failure), `low_plddt_contacts_spread` (the core passes, no single stretch does), `no_confident_core`, or `not_localised`.
 - `ipsae_footprint`: how many inter-chain PAE cells ipSAE reads and how few are interface contacts.
 - `lis_sparse_support`: `true` when LIS is averaged over less than 5% of the inter-chain block (mean of the two directions), including none. Then say what LIS is averaging over, with the counts from `scores.json` (`ingredients.lis_support_*`): LIS describes that small confident patch, not the interface. This was the commonest reason the localisation could not explain a disagreement. 5% is this project's line, not a published one.
-- `pdockq_inflated_by_overlap`: `true` when pDockQ is green, ipSAE_d0res and LIS are both red, and the chains clash at more than 10 backbone atom pairs (`interface.clashes.n_backbone_interchain`). Then the contact count pDockQ is built on is inflated by overlapping chains: say so, and do not treat pDockQ as evidence for an interface. It can only be `true` below AFDB's release thresholds, because every released dimer has ipSAE >= 0.6.
+- `pdockq_inflated_by_overlap`: `true` when pDockQ is green, ipSAE_d0res and LIS are both red, and the chains clash at 10 or more backbone atom pairs (`interface.clashes.n_backbone_interchain`). Then the contact count pDockQ is built on is inflated by overlapping chains: say so, and do not treat pDockQ as evidence for an interface. It can only be `true` below AFDB's release thresholds, because every released dimer has ipSAE >= 0.6.
 
 Name the driver's residue range and say what it is (low pLDDT, or confident residues with high PAE against the partner). Do not say whether it belongs at the interface: the scores cannot tell.
 
 On the 23 benchmark homodimers that pass ipSAE but fail pDockQ2, every one got a reading other than `not_localised`; where a driver was named, a median of 98% of its residues are unresolved in the experimental structure, against 15% of other interface residues.
+
+## Why the scores disagree (`readings` block)
+`diagnosis.json` carries `readings`, Section 7.5's plain-word explanations. They are explanations, not verdicts; several can be `true` at once.
+- `reading_overlap`: the chains clash at 10 or more backbone atom pairs between them (ours). pDockQ counts those contacts as if they were an interface.
+- `reading_low_confidence_interface`: 90% or more of contact pairs touch a residue below pLDDT 70 (`fraction_low_plddt_contacts`). Scores that average over contacts describe a region AlphaFold did not build confidently.
+- `reading_uncertain_placement`: ipSAE < 0.60, interface pLDDT >= 70, `contact_pae_median` >= 5 A, low-pLDDT contacts < 50%, and no overlap. Both chains are confident; their relative placement is not. pDockQ follows the contact count (`n_contact_pairs`) because it reads no PAE.
+- `reading_no_pattern`: the five scores are not all one band and nothing explains it (none of the above, no sparse LIS support, no pDockQ2 localisation cause). Say so plainly; do not invent a cause.
+- `ipsae_top`, `iptm_top`: the residue that sets each score (`residue` as chain:number:name, `direction`), `at_interface`, `partner_distance` (CB, A), `patch_size` (residues within 0.05 of the top value) and `patch_interface_fraction`; for ipTM, `row_fraction_pae_ge10`, the share of that residue's row ipTM averages over and ipSAE leaves out. `defined: false` when the score is 0.
+
+All cutoffs are provisional, derived from the 2026-12-21 analysis of about 820 disagreeing dimers (`threshold-reference.md` §11).
 
 ## How to read a disagreement
 Each score looks at something different, so a disagreement is information:
