@@ -17,6 +17,13 @@ python scripts/dimerdx.py fetch AF-0000000066067523 runs/pilot/AF-00000000660675
 python scripts/dimerdx.py fetch AF-0000000065825939 runs/pilot/AF-0000000065825939 --tar chunk_2747
 python scripts/dimerdx.py fetch <id> <dir> --tar shard_254_batch_0 --kind heterodimers
 ```
+Where the FTP area is mounted (on EBI's codon cluster, the data-mover nodes see
+`/nfs/ftp/public/databases/alphafold/collaborations/nvda/`), read the tar directly and skip the network:
+```bash
+python scripts/dimerdx.py fetch <id> <dir> --tar-path /nfs/ftp/public/databases/alphafold/collaborations/nvda/homodimers/chunk_2747.tar
+```
+Sorted homodimer tars are binary-searched with seeks; unsorted heterodimer tars are scanned, which is quick on a local disk.
+
 Find tar names (and every published score) for a list of IDs:
 ```bash
 python scripts/dimerdx.py locate ids.txt --kind homodimers --out meta.tsv   # column local_tar_name

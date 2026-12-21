@@ -29,7 +29,9 @@ Any skill can be run alone on files from anywhere. No skill reads another skill'
 python scripts/dimerdx.py run manifest.tsv runs/pilot --workers 6
 python scripts/dimerdx.py run manifest.tsv runs/bulk --steps fetch,verify,interface,scores,diagnose
 ```
-`manifest.tsv` is tab-separated with a `model_id` column and optional `pdb_id`, `tar`, `kind` (`homodimers` or `heterodimers`), `assembly`. The run is resumable: finished steps are skipped, failed steps are recorded in the step's JSON and in the `errors` column, and the run carries on. It ends by writing `cohort.tsv`.
+`manifest.tsv` is tab-separated with a `model_id` column and optional `pdb_id`, `tar`, `kind` (`homodimers` or `heterodimers`), `assembly`, `tar_path` (a local or mounted tar to read instead of the network). Other columns are ignored.
+
+On a cluster where the tars are visible only on some nodes (codon: data-mover nodes), run in two stages: `--steps fetch` there, then the remaining steps on compute nodes. Finished steps are skipped, so the second stage picks up the fetched files. The run is resumable: finished steps are skipped, failed steps are recorded in the step's JSON and in the `errors` column, and the run carries on. It ends by writing `cohort.tsv`.
 
 ## Where an agent adds value
 Run the batch as a plain command and wait for it. Then read `cohort.tsv`, and open `diagnosis.json`, `accuracy.json` and `report.txt` only for the dimers worth reading:

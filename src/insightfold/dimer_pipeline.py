@@ -196,17 +196,117 @@ def _tar_header(block: bytes) -> Tuple[str, int, str]:
     return name, size, chr(block[156])
 
 
-def _tar_resync(session, url: str, offset: int, total: int):
-    """Find the next regular-file header at or after `offset` in a remote tar."""
+def _tar_resync(read: Callable[[int, int], bytes], offset: int, total: int):
+    """Find the next regular-file header at or after `offset` in a tar read through `read`."""
     offset -= offset % 512
     while offset < total:
         length = min(8 << 20, total - offset)
-        data = _range(session, url, offset, length)
+        data = read(offset, length)
         for i in range(0, len(data) - 511, 512):
             if data[i + 257:i + 262] == b"ustar" and data[i + 156:i + 157] == b"0":
                 return offset + i, _tar_header(data[i:i + 512])
         offset += length - 512
     return None, None
+
+
+def _model_key(name: str) -> Optional[int]:
+    match = re.search(r"AF-(\d+)", os.path.basename(name))
+    return int(match.group(1)) if match else None
+
+
+def _search_sorted_tar(read: Callable[[int, int], bytes], total: int, model_id: str,
+                       directory: Path) -> Dict[str, str]:
+    """
+    Pull one model's mmCIF and PAE out of a tar whose members are sorted by model ID.
+
+    The NVIDIA tars are uncompressed containers of individually zstd-compressed
+    members. Sorting allows a binary search over byte offsets, so only a few
+    hundred kilobytes of an 8 GB tar are read. `read(offset, length)` returns
+    bytes, from a local file or over HTTP. Returns `{target: member}` for what
+    was found, possibly incomplete when the tar is not sorted.
+    """
+    import zstandard
+
+    key = int(model_id.split("-")[1])
+    low, high, start = 0, total, 0
+    while high - low > (48 << 20):
+        middle = (low + high) // 2
+        offset, header = _tar_resync(read, middle, total)
+        this = _model_key(header[0]) if header else None
+        if offset is None or offset >= high or this is None:
+            high = middle
+            continue
+        if this < key:
+            low = start = offset
+        else:
+            high = middle
+    offset, found = start, {}
+    while offset < total:
+        block = read(offset, 512)
+        if len(block) < 512 or block[257:262] != b"ustar":
+            break
+        name, size, kind_flag = _tar_header(block)
+        if kind_flag == "0":
+            this = _model_key(name)
+            if this is not None and this > key:
+                break
+            if this == key and (name.endswith(".cif.zst") or name.endswith(".json.zst")):
+                raw = read(offset + 512, size)
+                data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 31)
+                target = "model.cif" if name.endswith(".cif.zst") else "pae.json"
+                (directory / target).write_bytes(data)
+                found[target] = os.path.basename(name)[:-4]
+        offset += 512 + ((size + 511) // 512) * 512
+    return found
+
+
+def _scan_tar(fileobj, model_id: str, directory: Path) -> Dict[str, str]:
+    """Read a tar front to back, keeping only one model's mmCIF and PAE."""
+    import tarfile
+
+    import zstandard
+
+    found: Dict[str, str] = {}
+    with tarfile.open(fileobj=fileobj, mode="r|") as archive:
+        for member in archive:
+            name = os.path.basename(member.name)
+            if not name.startswith(model_id) or not name.endswith((".cif.zst", ".json.zst")):
+                continue
+            raw = archive.extractfile(member).read()
+            data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 31)
+            target = "model.cif" if name.endswith(".cif.zst") else "pae.json"
+            (directory / target).write_bytes(data)
+            found[target] = name[:-4]
+            if len(found) == 2:
+                break
+    return found
+
+
+def fetch_from_local_tar(model_id: str, tar_path: Path, directory: Path) -> Dict[str, Any]:
+    """
+    Pull one model's mmCIF and PAE out of a tar on a local or mounted filesystem.
+
+    Use this where the FTP area is mounted (on EBI's codon cluster, the data-mover
+    nodes see /nfs/ftp/public/databases/alphafold/collaborations/nvda/). Sorted
+    homodimer tars are binary-searched with seeks; heterodimer tars, which are
+    not sorted, are scanned front to back, which is quick on a local disk.
+    """
+    tar_path = Path(tar_path)
+    if not tar_path.is_file():
+        raise FileNotFoundError(f"tar not found: {tar_path}")
+    total = tar_path.stat().st_size
+    with tar_path.open("rb") as handle:
+        def read(offset: int, length: int) -> bytes:
+            handle.seek(offset)
+            return handle.read(length)
+
+        found, method = _search_sorted_tar(read, total, model_id, directory), "binary_search"
+        if set(found) != {"model.cif", "pae.json"}:
+            handle.seek(0)
+            found, method = _scan_tar(handle, model_id, directory), "scan"
+    if set(found) != {"model.cif", "pae.json"}:
+        raise FileNotFoundError(f"{model_id} not found in {tar_path} (got {sorted(found)})")
+    return {"source": "local_tar", "tar_path": str(tar_path), "members": found, "ftp_method": method}
 
 
 def fetch_from_ftp(model_id: str, tar: str, kind: str, directory: Path) -> Dict[str, Any]:
@@ -217,40 +317,11 @@ def fetch_from_ftp(model_id: str, tar: str, kind: str, directory: Path) -> Dict[
     zstd-compressed members, sorted by model ID. That ordering allows a binary
     search with HTTP range requests: about 100 small requests per model.
     """
-    import zstandard
-
     session = _session()
     url = FTP_TAR_URL.format(kind=kind, tar=tar.replace(".tar", ""))
     total = int(_request(session, "HEAD", url).headers["Content-Length"])
-    key = int(model_id.split("-")[1])
-    low, high, start = 0, total, 0
-    while high - low > (48 << 20):
-        middle = (low + high) // 2
-        offset, header = _tar_resync(session, url, middle, total)
-        if offset is None or offset >= high:
-            high = middle
-            continue
-        if int(re.match(r"AF-(\d+)", header[0]).group(1)) < key:
-            low = start = offset
-        else:
-            high = middle
-    offset, found = start, {}
-    while offset < total:
-        block = _range(session, url, offset, 512)
-        if block[257:262] != b"ustar":
-            break
-        name, size, kind_flag = _tar_header(block)
-        if kind_flag == "0":
-            this = int(re.match(r"AF-(\d+)", name).group(1))
-            if this > key:
-                break
-            if this == key and (name.endswith(".cif.zst") or name.endswith(".json.zst")):
-                raw = _range(session, url, offset + 512, size)
-                data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 31)
-                target = "model.cif" if name.endswith(".cif.zst") else "pae.json"
-                (directory / target).write_bytes(data)
-                found[target] = name[:-4]
-        offset += 512 + ((size + 511) // 512) * 512
+    found = _search_sorted_tar(lambda offset, length: _range(session, url, offset, length),
+                               total, model_id, directory)
     method = "binary_search"
     if set(found) != {"model.cif", "pae.json"} and total <= STREAM_LIMIT:
         # Heterodimer tars are smaller (about 0.5 GB) and not sorted by ID, so
@@ -264,26 +335,9 @@ def fetch_from_ftp(model_id: str, tar: str, kind: str, directory: Path) -> Dict[
 
 def _fetch_by_stream(session, url: str, model_id: str, directory: Path) -> Dict[str, str]:
     """Read a remote tar front to back, keeping only one model's mmCIF and PAE."""
-    import tarfile
-
-    import zstandard
-
-    found: Dict[str, str] = {}
     with session.get(url, stream=True, timeout=TIMEOUT) as response:
         response.raise_for_status()
-        with tarfile.open(fileobj=response.raw, mode="r|") as archive:
-            for member in archive:
-                name = os.path.basename(member.name)
-                if not name.startswith(model_id) or not name.endswith((".cif.zst", ".json.zst")):
-                    continue
-                raw = archive.extractfile(member).read()
-                data = zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 31)
-                target = "model.cif" if name.endswith(".cif.zst") else "pae.json"
-                (directory / target).write_bytes(data)
-                found[target] = name[:-4]
-                if len(found) == 2:
-                    break
-    return found
+        return _scan_tar(response.raw, model_id, directory)
 
 
 def fetch_from_api(model_id: str, directory: Path) -> Optional[Dict[str, Any]]:
@@ -302,10 +356,17 @@ def fetch_from_api(model_id: str, directory: Path) -> Optional[Dict[str, Any]]:
 
 
 def step_fetch(model_id: str, directory: Path, tar: Optional[str] = None,
-               kind: str = "homodimers") -> Dict[str, Any]:
-    """Get `model.cif` and `pae.json` for one model: AFDB API first, FTP second."""
+               kind: str = "homodimers", tar_path: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Get `model.cif` and `pae.json` for one model.
+
+    With `tar_path` (a tar on a local or mounted filesystem) the files are read
+    from it and nothing goes over the network. Otherwise: AFDB API first, then
+    the FTP tar named by `tar` over HTTP.
+    """
     directory.mkdir(parents=True, exist_ok=True)
-    info = fetch_from_api(model_id, directory)
+    info = fetch_from_local_tar(model_id, Path(tar_path), directory) if tar_path else \
+        fetch_from_api(model_id, directory)
     if info is None:
         if not tar:
             raise FileNotFoundError(
@@ -314,7 +375,8 @@ def step_fetch(model_id: str, directory: Path, tar: Optional[str] = None,
         info = fetch_from_ftp(model_id, tar, kind, directory)
     cif, pae = model_paths(directory)
     return _write_json(directory / "source.json",
-                       _envelope("fetch", model_id, released_in_afdb=info["source"] == "afdb_api",
+                       _envelope("fetch", model_id,
+                                 released_in_afdb=True if info["source"] == "afdb_api" else None,
                                  cif_bytes=cif.stat().st_size, pae_bytes=pae.stat().st_size, **info))
 
 
@@ -1107,7 +1169,8 @@ def run_one(row: Dict[str, str], run_dir: Path, steps: Sequence[str] = ALL_STEPS
 
     actions: Dict[str, Tuple[str, Callable[[], Any]]] = {
         "fetch": ("source.json", lambda: step_fetch(model_id, directory, row.get("tar") or None,
-                                                    row.get("kind") or "homodimers")),
+                                                    row.get("kind") or "homodimers",
+                                                    row.get("tar_path") or None)),
         "verify": ("verify.json", lambda: step_verify(model_id, cif, pae, directory / "verify.json")),
         "interface": ("interface.json", lambda: step_interface(model_id, cif, pae, directory / "interface.json")),
         "scores": ("scores.json", lambda: step_scores(model_id, cif, pae, directory / "scores.json")),
@@ -1140,7 +1203,8 @@ def run_one(row: Dict[str, str], run_dir: Path, steps: Sequence[str] = ALL_STEPS
 
 
 def read_manifest(path: Path) -> List[Dict[str, str]]:
-    """TSV with a `model_id` column and optional `pdb_id`, `tar`, `kind`, `assembly`."""
+    """TSV with a `model_id` column and optional `pdb_id`, `tar`, `kind`, `assembly`,
+    `tar_path` (a local tar to read instead of the network). Other columns are ignored."""
     with path.open() as handle:
         return [dict(row) for row in csv.DictReader(handle, delimiter="\t") if row.get("model_id")]
 
@@ -1184,6 +1248,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("dir", type=Path)
     p.add_argument("--tar", help="FTP tar name, e.g. chunk_2747 (needed for unreleased models)")
     p.add_argument("--kind", default="homodimers", choices=("homodimers", "heterodimers"))
+    p.add_argument("--tar-path", type=Path,
+                   help="full path of the tar on a local or mounted filesystem; skips the network")
 
     p = sub.add_parser("locate", help="find FTP metadata rows (tar names, scores) for model IDs")
     p.add_argument("ids", type=Path, help="text file, one model ID per line")
@@ -1230,7 +1296,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     command = args.command
     if command == "fetch":
-        result = step_fetch(args.model_id, args.dir, args.tar, args.kind)
+        result = step_fetch(args.model_id, args.dir, args.tar, args.kind, args.tar_path)
     elif command == "locate":
         ids = [line.strip() for line in args.ids.read_text().splitlines() if line.strip()]
         rows = locate(ids, args.kind)
