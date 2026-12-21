@@ -21,6 +21,7 @@ python scripts/dimerdx.py diagnose <dir>      # writes diagnosis.json and report
 - `driver`: the stretch whose removal raises pDockQ2 most, if by at least 0.05.
 - `reading`: `pdockq2_passes`, `one_segment` (the driver alone explains the failure), `low_plddt_contacts_spread` (the core passes, no single stretch does), `no_confident_core`, or `not_localised`.
 - `ipsae_footprint`: how many inter-chain PAE cells ipSAE reads and how few are interface contacts.
+- `lis_sparse_support`: `true` when LIS is averaged over less than 5% of the inter-chain block (mean of the two directions), including none. Then say what LIS is averaging over, with the counts from `scores.json` (`ingredients.lis_support_*`): LIS describes that small confident patch, not the interface. This was the commonest reason the localisation could not explain a disagreement. 5% is this project's line, not a published one.
 - `pdockq_inflated_by_overlap`: `true` when pDockQ is green, ipSAE_d0res and LIS are both red, and the chains clash at more than 10 backbone atom pairs (`interface.clashes.n_backbone_interchain`). Then the contact count pDockQ is built on is inflated by overlapping chains: say so, and do not treat pDockQ as evidence for an interface. It can only be `true` below AFDB's release thresholds, because every released dimer has ipSAE >= 0.6.
 
 Name the driver's residue range and say what it is (low pLDDT, or confident residues with high PAE against the partner). Do not say whether it belongs at the interface: the scores cannot tell.

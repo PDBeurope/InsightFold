@@ -658,6 +658,30 @@ by the user who commissioned this work, not re-measured here).
 
 ---
 
+## 10. LIS support: when LIS rests on very few pairs
+
+Not a confidence score, no traffic light, not in `THRESHOLDS`. It decides one sentence of
+Section 7.5's reading. The numbers themselves (how many inter-chain pairs LIS averages over, per
+direction, and what fraction of the block that is) are printed wherever LIS is printed, with no
+threshold and no verdict.
+
+| Constant | Value | Applied to | Provenance |
+|---|---|---|---|
+| `LIS_SPARSE_SUPPORT_FRACTION` | **0.05** | mean over the two directions of the share of inter-chain pairs with PAE < 12 Å; sparse when `<` | **HEURISTIC** |
+
+**Why the number is needed.** LIS is a mean over the pairs below 12 Å only (`ipsae_v4.py:712-718`);
+pairs above the cutoff are left out, not counted against it. So a LIS that passes Kim's 0.21 can
+come from a small confident patch while the rest of the block is uncertain, and the cohort analysis
+found this the commonest reason Section 7.5 could not explain a disagreement.
+
+**Why 5%.** On the 23 clash-validation models (2026-12-21), a released heterodimer,
+`AF-0000000210839694`, has green LIS 0.39 from 2.5% and 4.5% of its block; the next lowest released
+model, `AF-0000000204760449`, has 7.8% and 8.2%; most released models are above 10%. 5% is a round
+number that catches the first and not the second. It is a judgement call on 23 models, not a
+calibration, and Kim 2024 publishes nothing on it. Present it as this notebook's own line.
+
+---
+
 ## Citation policy — metric vs threshold
 
 Decided with the user 2026-09-08. **Separate the metric from the threshold, and credit both.**

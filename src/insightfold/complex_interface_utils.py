@@ -274,6 +274,9 @@ __all__ = [
     "show_localisation",
     "report_clashes",
     "contacts_inflated_by_overlap",
+    "format_lis_support",
+    "LIS_SPARSE_SUPPORT_FRACTION",
+    "lis_support_is_sparse",
     # plotting: style and palette
     "NOTEBOOK_RC_PARAMS",
     "apply_plot_style",
@@ -5543,6 +5546,54 @@ class LISResult:
         """`|x -> y  -  y -> x|` (R008)."""
         return abs(self.forward_score - self.reverse_score)
 
+    @property
+    def n_block_pairs(self) -> int:
+        """Inter-chain pairs in one directional block, `nx * ny` (both are the same size)."""
+        return self.forward.n_pairs
+
+    @property
+    def support_pairs(self) -> float:
+        """Pairs LIS averages over (PAE below the cutoff), mean of the two directions.
+        The per-direction counts are `forward.n_valid_pairs` / `reverse.n_valid_pairs`."""
+        return (self.forward.n_valid_pairs + self.reverse.n_valid_pairs) / 2.0
+
+    @property
+    def support_fraction(self) -> float:
+        """`support_pairs` as a share of the block, mean of the two directions."""
+        return (self.forward.fraction_valid + self.reverse.fraction_valid) / 2.0
+
+
+def _percent(fraction: float) -> str:
+    """`'89.3%'`, `'0.6%'`, `'0.004%'`, `'0%'`: enough digits that a small share is not
+    printed as zero.
+
+    >>> [_percent(f) for f in (0.8929, 0.006, 0.00004, 0.0)]
+    ['89.3%', '0.6%', '0.004%', '0%']
+    """
+    if fraction == 0:
+        return "0%"
+    return f"{100 * fraction:.3f}%" if fraction < 0.001 else f"{100 * fraction:.1f}%"
+
+
+def format_lis_support(result: "LISResult") -> str:
+    """
+    How much of the inter-chain PAE LIS is averaged over, one count per direction:
+    the pairs with PAE below the cutoff, out of the whole block. Numbers only, no
+    verdict.
+
+    Example
+    -------
+    >>> block_xy = np.array([[0.0, 24.0], [6.0, 24.0]], dtype=np.float32)
+    >>> block_yx = np.array([[3.0, 24.0], [24.0, 24.0]], dtype=np.float32)
+    >>> z = np.zeros((2, 2), dtype=np.float32)
+    >>> format_lis_support(compute_lis(ChainPairPAE('A', 'B', block_xy, block_yx, z, z)))
+    'from 2 (A→B) and 1 (B→A) of 4 inter-chain pairs (50.0% and 25.0%)'
+    """
+    f, r = result.forward, result.reverse
+    return (f"from {f.n_valid_pairs:,} ({f.chain_row}→{f.chain_col}) and {r.n_valid_pairs:,} "
+            f"({r.chain_row}→{r.chain_col}) of {result.n_block_pairs:,} inter-chain pairs "
+            f"({_percent(f.fraction_valid)} and {_percent(r.fraction_valid)})")
+
 
 def compute_lis(
     pair: ChainPairPAE,
@@ -5590,6 +5641,11 @@ def compute_lis(
     0.375
     >>> result.delta
     0.75
+
+    How much of the block it rests on, per direction and as the mean:
+
+    >>> result.support_pairs, result.n_block_pairs, result.support_fraction
+    (1.0, 4, 0.25)
     """
 
     def _direction(block: np.ndarray, row_chain: str, col_chain: str) -> LISDirection:
@@ -6815,6 +6871,28 @@ interface. Not a confidence score: it has no traffic light and is not in
 `THRESHOLDS`."""
 
 
+LIS_SPARSE_SUPPORT_FRACTION: float = 0.05
+"""Below this mean share of inter-chain pairs with PAE < 12 Å, LIS rests on very few
+pairs and Section 7.5 says so (`threshold-reference.md` §10). HEURISTIC: on the
+validation models it separates a released heterodimer whose green LIS comes from
+2.5-4.5% of its block from the next lowest at about 8%. Not a confidence score:
+it decides one sentence, and the numbers themselves are printed without it."""
+
+
+def lis_support_is_sparse(result: "LISResult") -> bool:
+    """
+    True when LIS is averaged over less than `LIS_SPARSE_SUPPORT_FRACTION` of the
+    inter-chain block (mean of the two directions), including none at all.
+
+    >>> z = np.zeros((2, 2), dtype=np.float32)
+    >>> sparse = compute_lis(ChainPairPAE('A', 'B', np.full((2, 2), 20.0, np.float32),
+    ...                                   np.full((2, 2), 20.0, np.float32), z, z))
+    >>> lis_support_is_sparse(sparse), lis_support_is_sparse(compute_lis(ChainPairPAE('A', 'B', z, z, z, z)))
+    (True, False)
+    """
+    return result.support_fraction < LIS_SPARSE_SUPPORT_FRACTION
+
+
 # ---------------------------------------------------------------------------
 # Section 7: one summary object, read by both the table and the prose (R080)
 # ---------------------------------------------------------------------------
@@ -7291,6 +7369,7 @@ def format_summary_table_html(
     summary: ConfidenceSummary,
     title: str = "",
     subtitle: str = "",
+    notes: Optional[Mapping[str, str]] = None,
 ) -> str:
     """
     Render the summary table, provenance column included.
@@ -7313,6 +7392,8 @@ def format_summary_table_html(
                   by a `<br>`. Interpolated verbatim, so a caller passing a
                   protein name straight from AFDB should escape it first; every
                   string taken from the summary itself is escaped here.
+        notes:    `{score name: text}` shown in small type under that score's
+                  value, e.g. how many pairs LIS is averaged over. Escaped.
 
     Returns:
         An HTML string, for `IPython.display.HTML`.
@@ -7345,7 +7426,10 @@ def format_summary_table_html(
             f'{esc(row.display)}{"" if row.independent else dagger}'
             '</td>'
             '<td style="padding:6px 12px;text-align:center;font-size:1.15em;'
-            f'font-weight:bold;">{row.value:.4f}</td>'
+            f'font-weight:bold;">{row.value:.4f}'
+            + (f'<div style="font-size:0.7em;font-weight:normal;color:#555;">'
+               f'{esc(notes[row.name])}</div>' if notes and row.name in notes else '')
+            + '</td>'
             '<td style="padding:6px 12px;text-align:center;">'
             f'<span style="background:{row.colour_hex};color:white;'
             'padding:3px 10px;border-radius:12px;font-weight:bold;'
@@ -7408,6 +7492,7 @@ def format_summary_table_html(
 def format_diagnostic_report(
     summary: ConfidenceSummary,
     width: int = 63,
+    notes: Optional[Mapping[str, str]] = None,
 ) -> str:
     """
     The plain-text diagnostic, rendered from the same object as the table.
@@ -7420,6 +7505,8 @@ def format_diagnostic_report(
     Args:
         summary: From `summarise_scores`.
         width:   Wrap width.
+        notes:   `{score name: text}` printed under that score's line, e.g. how
+                 many pairs LIS is averaged over. Facts only, never a band.
 
     Returns:
         A ready-to-print block of text.
@@ -7454,6 +7541,8 @@ def format_diagnostic_report(
             f" {mark}{row.display:14s}: {row.value:.4f}  "
             f"[{row.label}]  {row.provenance}"
         )
+        if notes and row.name in notes:
+            lines.append(f"  {'':14s}  {notes[row.name]}")
     lines.append("─" * 65)
     return "\n".join(lines)
 
@@ -7927,6 +8016,7 @@ def format_localisation_report(
     max_segments: int = 12,
     clashes: "Optional[ClashCounts]" = None,
     scores: Optional[Mapping[str, float]] = None,
+    lis_result: "Optional[LISResult]" = None,
 ) -> str:
     """
     Section 7.5 as text: the core-versus-rest split, the segments, the driver,
@@ -7941,6 +8031,31 @@ def format_localisation_report(
     count. With `scores` as well, the pattern `contacts_inflated_by_overlap`
     tests (pDockQ green, ipSAE and LIS red, chains overlapping) is named as the
     reason pDockQ disagrees with the others.
+
+    With `lis_result`, the reading says what LIS is averaging over when that is less than
+    `LIS_SPARSE_SUPPORT_FRACTION` of the inter-chain block (`lis_support_is_sparse`):
+    LIS leaves out every pair above 12 Å rather than counting it against the
+    score, so it can describe a small confident patch, not the interface.
+
+    Example
+    -------
+    Seven residues a side; one inter-chain pair is confident (PAE 1), so LIS rests
+    on 1 of 49 pairs in each direction:
+
+    >>> xa = np.array([[0, 0, 0]] + [[100.0 * k, 0, 0] for k in range(1, 6)] + [[40, 0, 0]],
+    ...               dtype=np.float32)
+    >>> xb = xa.copy(); xb[:, 1] = 3.0; xb[1:6, 1] = 60.0
+    >>> a = ChainCoords('A', xa, np.arange(1, 8, dtype=np.int32), np.array(['ALA'] * 7),
+    ...                 np.array([95, 90, 90, 90, 90, 90, 40], dtype=np.float32))
+    >>> b = ChainCoords('B', xb, np.arange(1, 8, dtype=np.int32), np.array(['ALA'] * 7),
+    ...                 np.full(7, 95, dtype=np.float32))
+    >>> block = np.full((7, 7), 30.0, dtype=np.float32); block[0, 0] = 1.0; block[6, 6] = 25.0
+    >>> pae = ChainPairPAE('A', 'B', block, block.T.copy(),
+    ...                    np.zeros((7, 7), dtype=np.float32), np.zeros((7, 7), dtype=np.float32))
+    >>> loc = localise_interface(detect_interface(a, b), pae, a.plddt, b.plddt, a.res_ids, b.res_ids)
+    >>> text = ' '.join(format_localisation_report(loc, 'A', 'B', lis_result=compute_lis(pae)).split())
+    >>> 'from 1 (A→B) and 1 (B→A) of 49 inter-chain pairs (2.0% and 2.0%)' in text
+    True
     """
     labels = {loc.chain_x: label_x, loc.chain_y: label_y}
     lines = ["INTERFACE LOCALISATION: which residues drive the scores", "─" * 65]
@@ -8056,6 +8171,17 @@ def format_localisation_report(
         lines.append("  pDockQ2 stays below its cutoff on the confident core and without any single "
                      "segment, so no one region explains it: the contacts as a whole carry high PAE, "
                      "or are few.")
+    if lis_result is not None and lis_support_is_sparse(lis_result):
+        if lis_result.support_pairs == 0:
+            lines.append(
+                f"  LIS is 0 because not one of the {lis_result.n_block_pairs:,} inter-chain pairs has PAE below "
+                f"{lis_result.lis_cutoff:.0f} Å in either direction: there is nothing for it to average.")
+        else:
+            lines.append(
+                f"  LIS ({lis_result.score:.2f}) is an average over only the inter-chain pairs with PAE below "
+                f"{lis_result.lis_cutoff:.0f} Å, {format_lis_support(lis_result)}. Every other pair is left out "
+                "rather than counted against it, so LIS describes that small confident patch, not the "
+                "interface as a whole.")
     lines.append(
         "  ipSAE and LIS read confident relative placement across the whole chain pair, and only a "
         "small share of what they read is the interface itself. A high ipSAE says the chains are "
@@ -12487,20 +12613,22 @@ def format_lis_report(
              f'|Δ| {result.delta:.4f}']
     for direction in (result.forward, result.reverse):
         lines.append(
-            f'  LIA, {names[direction.chain_row]} → {names[direction.chain_col]} : '
-            f'{direction.n_valid_pairs} of {direction.n_pairs} inter-chain cells '
-            f'below {result.lis_cutoff:.0f} Å '
-            f'({100 * direction.fraction_valid:.1f}%)')
+            f'  {names[direction.chain_row]} → {names[direction.chain_col]} : from '
+            f'{direction.n_valid_pairs:,} of {direction.n_pairs:,} inter-chain pairs '
+            f'({_percent(direction.fraction_valid)}), those with PAE below '
+            f'{result.lis_cutoff:.0f} Å (the local interaction area)')
     lines.append(_threshold_line('threshold        ', 'lis', both_provenances=True))
     return '\n'.join(lines)
 
 
-def format_score_values(scores: Mapping[str, float]) -> str:
+def format_score_values(scores: Mapping[str, float], lis: "Optional[LISResult]" = None) -> str:
     """
     Section 4.6: the seven collected values, one per line, under a rule.
 
     Args:
         scores: `{THRESHOLDS key: value}`.
+        lis:    `compute_lis` result. When given, the LIS line says how many
+                inter-chain pairs it is averaged over (`format_lis_support`).
 
     Returns:
         A leading blank line, the rule, then one line per score.
@@ -12515,6 +12643,7 @@ def format_score_values(scores: Mapping[str, float]) -> str:
     """
     lines = ['', '── Score Results ──────────────────────────────']
     lines += [f'  {SCORE_DISPLAY_NAMES[name]:18s}: {value:.4f}'
+              + (f', {format_lis_support(lis)}' if name == 'lis' and lis is not None else '')
               for name, value in scores.items()]
     return '\n'.join(lines)
 
@@ -13197,7 +13326,7 @@ def report_all_scores(session: DimerSession) -> None:
         'pdockq2': r['pdockq2'].score,
         'lis': r['lis'].score,
     }
-    print(format_score_values(session.scores))
+    print(format_score_values(session.scores, lis=r['lis']))
 
 
 def report_directional(session: DimerSession, direction=None) -> None:
@@ -13221,6 +13350,7 @@ def report_directional(session: DimerSession, direction=None) -> None:
     print(format_directional_report(deltas, session.chain_x, session.chain_y,
                                     label_x=session.short_x, label_y=session.short_y,
                                     direction=session.direction))
+    print(f"  LIS, per direction: {format_lis_support(r['lis'])}")
     # n0dom is the mechanism, not a separate finding: the domain size that sets d0dom
     # is itself counted per direction, so the two d0dom columns are not one
     # measurement under two names.
@@ -13255,6 +13385,13 @@ def report_view_conventions(session: DimerSession) -> None:
         print(format_view_conventions(session.full_x, session.full_y))
 
 
+def _score_notes(session: DimerSession) -> Dict[str, str]:
+    """Facts printed beside a score wherever the summary is rendered: for LIS, how
+    many inter-chain pairs it is averaged over. Never a band or a verdict."""
+    lis = session.results.get('lis')
+    return {'lis': format_lis_support(lis)} if lis is not None else {}
+
+
 def report_verdict(session: DimerSession) -> None:
     """Build the summary once; the table, the figure and the prose below are three
     renderings of it, not three derivations that happen to usually agree."""
@@ -13271,6 +13408,7 @@ def show_summary_table(session: DimerSession) -> None:
         session.summary,
         title=f'Confidence Score Summary: {session.accession}',
         subtitle=f'{session.full_x}<br>{session.full_y}',
+        notes=_score_notes(session),
     )))
 
 
@@ -13283,7 +13421,7 @@ def report_diagnostics(session: DimerSession) -> None:
     threshold is compared twice and none is recomputed. The interface statistics are
     read back from objects built earlier, so this cannot disagree with the sections
     above it."""
-    print(format_diagnostic_report(session.summary))
+    print(format_diagnostic_report(session.summary, notes=_score_notes(session)))
     print(format_interface_statistics(session.contacts, session.plddt_stats,
                                       label_x=session.short_x, label_y=session.short_y,
                                       clashes=session.clashes))
@@ -13301,7 +13439,8 @@ def report_localisation(session: DimerSession) -> None:
         session.chains[session.chain_x].res_ids, session.chains[session.chain_y].res_ids,
     )
     print(format_localisation_report(loc, label_x=session.short_x, label_y=session.short_y,
-                                     clashes=session.clashes, scores=session.scores or None))
+                                     clashes=session.clashes, scores=session.scores or None,
+                                     lis_result=session.results.get('lis')))
 
 
 def show_localisation(session: DimerSession) -> None:

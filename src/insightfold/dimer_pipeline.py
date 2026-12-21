@@ -654,6 +654,14 @@ def _scores_payload(session, cif_text: str) -> Dict[str, Any]:
         "ipsae_n0dom": [int(ipsae.n0dom_xy), int(ipsae.n0dom_yx)],
         "ipsae_pae_cutoff": float(ipsae.pae_cutoff),
         "lis_cutoff": float(lis.lis_cutoff),
+        # What LIS is averaged over: inter-chain pairs with PAE below the cutoff.
+        "lis_block_pairs": int(lis.n_block_pairs),
+        "lis_support_pairs": {"forward": int(lis.forward.n_valid_pairs),
+                              "reverse": int(lis.reverse.n_valid_pairs),
+                              "mean": _num(lis.support_pairs)},
+        "lis_support_fraction": {"forward": _num(lis.forward.fraction_valid),
+                                 "reverse": _num(lis.reverse.fraction_valid),
+                                 "mean": _num(lis.support_fraction)},
     }
     directional = {
         "ipsae_d0res": _directional(ipsae.d0res), "ipsae_d0chn": _directional(ipsae.d0chn),
@@ -723,6 +731,8 @@ def _localisation_payload(session) -> Dict[str, Any]:
     return {
         "pdockq_inflated_by_overlap": bool(ciu.contacts_inflated_by_overlap(session.scores, session.clashes))
         if session.scores else None,
+        "lis_sparse_support": bool(ciu.lis_support_is_sparse(session.results["lis"]))
+        if "lis" in session.results else None,
         "plddt_cutoff": loc.plddt_cutoff,
         "n_contact_pairs": loc.n_contact_pairs, "n_core_pairs": loc.n_core_pairs,
         "n_low_plddt_pairs": loc.n_low_pairs, "fraction_low_plddt_pairs": _num(loc.fraction_low),
@@ -1132,7 +1142,10 @@ RECORD_COLUMNS = [
     "interface_plddt_below_70", "contact_pae_median", "pdockq2_mean_ptm", "pdockq2_x",
     "interchain_pae_fraction_below_10", "n_clash_backbone_interchain", "n_clash_heavy_atom_interchain",
     "n_clash_backbone", "n_clash_heavy_atom", "published_n_clash_backbone", "published_n_clash_heavy_atom",
-    "chains_overlap", "pdockq_inflated_by_overlap", "n_green", "max_abs_diff_vs_published",
+    "n_clash_disulfides_excluded_interchain", "chains_overlap", "pdockq_inflated_by_overlap",
+    "lis_support_pairs_forward", "lis_support_pairs_reverse", "lis_support_pairs",
+    "lis_support_fraction_forward", "lis_support_fraction_reverse", "lis_support_fraction",
+    "lis_sparse_support", "n_green", "max_abs_diff_vs_published",
     "fraction_low_plddt_pairs", "pdockq2_core", "localisation_reading", "driver_segment",
     "driver_effect", "driver_mean_plddt", "driver_mean_contact_pae",
     "pdb_id", "native_chains", "dockq", "dockq_class", "fnat", "irmsd", "lrmsd",
@@ -1170,9 +1183,16 @@ def step_collate(directory: Path) -> Dict[str, Any]:
                           n_clash_backbone=clashes["n_backbone"], n_clash_heavy_atom=clashes["n_heavy_atom"],
                           published_n_clash_backbone=clashes["published_n_backbone"],
                           published_n_clash_heavy_atom=clashes["published_n_heavy_atom"],
+                          n_clash_disulfides_excluded_interchain=clashes.get("n_disulfides_excluded_interchain"),
                           chains_overlap=clashes["chains_overlap"])
     if "scores" in ok:
         record.update(ok["scores"]["scores"])
+        ingredients = ok["scores"]["ingredients"]
+        for key in ("lis_support_pairs", "lis_support_fraction"):
+            if key in ingredients:
+                record.update({f"{key}_forward": ingredients[key]["forward"],
+                               f"{key}_reverse": ingredients[key]["reverse"],
+                               key: ingredients[key]["mean"]})
         record.update(pdockq2_mean_ptm=ok["scores"]["ingredients"]["pdockq2_mean_ptm"],
                       pdockq2_x=ok["scores"]["ingredients"]["pdockq2_x"],
                       max_abs_diff_vs_published=ok["scores"]["max_abs_diff_vs_published"])
@@ -1187,7 +1207,8 @@ def step_collate(directory: Path) -> Dict[str, Any]:
         if loc:
             record.update(fraction_low_plddt_pairs=loc["fraction_low_plddt_pairs"],
                           pdockq2_core=loc["pdockq2_core"], localisation_reading=loc["reading"],
-                          pdockq_inflated_by_overlap=loc.get("pdockq_inflated_by_overlap"))
+                          pdockq_inflated_by_overlap=loc.get("pdockq_inflated_by_overlap"),
+                          lis_sparse_support=loc.get("lis_sparse_support"))
             if loc["driver"]:
                 d = loc["driver"]
                 record.update(driver_segment=f"{d['chain']}:{d['residues']}", driver_effect=d["effect"],
