@@ -628,13 +628,19 @@ whether the two chains pass through each other, so that pDockQ's contact count i
 
 | Constant | Value | Applied to | Provenance |
 |---|---|---|---|
-| `OVERLAP_MIN_CLASHES` | **10** (provisional) | backbone clashes *between the two chains* (ours), overlap when `>=` | **HEURISTIC**, DERIVED from the 2026-12-21 atlas analysis; borrows AFDB's earlier number |
+| `OVERLAP_MIN_CLASHES` | **5** | backbone clashes *between the two chains* (ours), overlap when `>=` | **HEURISTIC**, DERIVED from the cohort rerun of the 2026-12-21 atlas analysis |
+
+**Set by the cohort rerun (2026-12-21): 5.** The lowest value that keeps dimers already explained
+by other readings at 5% or less flagged in both datasets (homodimers 1.4%, heterodimers 4.5%).
+The two groups are far apart: explained dimers have a median of 0 between-chain backbone clashes,
+overlap cases a median of 490 (homodimers) and 106 (heterodimers). This replaces the provisional
+10 below; the history is kept because the number was quoted elsewhere.
 
 **Changed 2026-12-21 (score readings).** This constant was `INTERCHAIN_CLASH_LIMIT`, tested with
 `>`. The cohort analysis that defined the Section 7.5 readings (§11) tested `>= 10`, so the
 constant was renamed and its test changed to `>=`, and every use (Section 2's "the chains
 overlap", `contacts_inflated_by_overlap`, reading (a)) now shares it, so no two parts of the
-notebook can disagree at exactly 10. The cohort rerun will set the final value.
+notebook can disagree at the threshold. The cohort rerun then set the value to 5 (above).
 
 The clash definition itself (what counts as one clash) is in `clash-reference.md`.
 
@@ -652,11 +658,13 @@ only the inter-chain part measures. The four unreleased models validated in `cla
 have 77 to 851 backbone clashes between the chains; on `AF-0000000065809625` (pDockQ 0.742, ipSAE
 and LIS 0) all 851 of its backbone clashes are.
 
-**Why it is a judgement call.** No publication sets a limit on inter-chain clashes. 10 sits
-between the two groups above (at most 5 against at least 77), but that is 14 models, not a
-calibration. Present it as this notebook's own line.
+**Why it is still a judgement call.** No publication sets a limit on inter-chain clashes, and the
+cohort rule ("explained dimers flagged at 5% or less") is this project's choice of operating point.
+Present it as this notebook's own line. On the 23 clash-validation models, 5 flags two released
+dimers that 10 did not: `AF-0000000070176159` (5 between-chain backbone clashes) and
+`AF-0000000066280185` (10, already flagged at `>= 10`).
 
-**What the flag means.** At 10 or more, the report says the chains overlap (reading (a), §11) and that pDockQ counts
+**What the flag means.** At 5 or more, the report says the chains overlap (reading (a), §11) and that pDockQ counts
 those contacts. When in addition pDockQ is green while ipSAE_d0res and LIS are red, Section 7.5
 says pDockQ's contact count is inflated by overlapping chains. Across AFDB's 17 M homodimers the
 most extreme high-pDockQ, near-zero-ipSAE cases all carry backbone clashes (median 749, reported
@@ -673,18 +681,21 @@ threshold and no verdict.
 
 | Constant | Value | Applied to | Provenance |
 |---|---|---|---|
-| `LIS_SPARSE_SUPPORT_FRACTION` | **0.05** | mean over the two directions of the share of inter-chain pairs with PAE < 12 Å; sparse when `<` | **HEURISTIC** |
+| `LIS_SPARSE_SUPPORT_FRACTION` | **0.02** | mean over the two directions of the share of inter-chain pairs with PAE < 12 Å; sparse when `<` | **HEURISTIC**, DERIVED from the cohort rerun of the 2026-12-21 atlas analysis |
 
 **Why the number is needed.** LIS is a mean over the pairs below 12 Å only (`ipsae_v4.py:712-718`);
 pairs above the cutoff are left out, not counted against it. So a LIS that passes Kim's 0.21 can
 come from a small confident patch while the rest of the block is uncertain, and the cohort analysis
 found this the commonest reason Section 7.5 could not explain a disagreement.
 
-**Why 5%.** On the 23 clash-validation models (2026-12-21), a released heterodimer,
-`AF-0000000210839694`, has green LIS 0.39 from 2.5% and 4.5% of its block; the next lowest released
-model, `AF-0000000204760449`, has 7.8% and 8.2%; most released models are above 10%. 5% is a round
-number that catches the first and not the second. It is a judgement call on 23 models, not a
-calibration, and Kim 2024 publishes nothing on it. Present it as this notebook's own line.
+**Why 2% (set by the cohort rerun, 2026-12-21).** At 2% the sentence flags 72% (homodimers) and
+62% (heterodimers) of the low-confidence-interface dimers, where LIS resting on few pairs is the
+point, and about 5% of dimers already explained by other readings. The provisional 5% flagged
+16-20% of explained dimers. Kim 2024 publishes nothing on it; present it as this notebook's own line.
+
+*Superseded (kept for the record):* the first value, 5%, was chosen on the 23 clash-validation
+models, where it caught `AF-0000000210839694` (green LIS 0.39 from 2.5% and 4.5% of its block, mean
+3.5%). At 2% that model is no longer flagged.
 
 ---
 
@@ -695,20 +706,25 @@ pass/fail, nothing here enters `THRESHOLDS`. Each reading prints only when its c
 several may print together. The definitions are the ones the **2026-12-21 atlas analysis** tested
 on about 820 dimers whose scores disagree, where these three causes covered most of what the
 pDockQ2 localisation (§7.5's earlier readings) left unexplained. Every number is **HEURISTIC,
-DERIVED from that analysis**, and provisional until the cohort rerun.
+DERIVED from that analysis**. The cohort rerun (2026-12-21) set `OVERLAP_MIN_CLASHES` to 5 (§9),
+`LIS_SPARSE_SUPPORT_FRACTION` to 2% (§10) and the meaning of "the scores disagree" for (d) below;
+the other values stand as tested.
 
 | Constant | Value | Reading | Test |
 |---|---|---|---|
-| `OVERLAP_MIN_CLASHES` | 10 | (a) overlapping chains | between-chain backbone clashes (ours, `clash-reference.md` §3) `>=` 10. Shared with §9 |
+| `OVERLAP_MIN_CLASHES` | 5 | (a) overlapping chains | between-chain backbone clashes (ours, `clash-reference.md` §3) `>=` 5. Shared with §9 |
 | `LOW_CONFIDENCE_INTERFACE_MIN_FRACTION` | 0.9 | (b) low-confidence interface | share of contact pairs with at least one residue below pLDDT 70 (`LOCALISATION_PLDDT_CUTOFF`) `>=` 0.9 |
 | `UNCERTAIN_PLACEMENT_MAX_IPSAE` | 0.60 | (c) uncertain placement | ipSAE_d0res `<` 0.60 |
 | `UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT` | 70 | (c) | mean interface pLDDT (`InterfacePLDDT.mean_interface`, pDockQ's own) `>=` 70 |
 | `UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE` | 5.0 Å | (c) | median PAE over the contact pairs, both directions pooled, `>=` 5 |
 | `UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION` | 0.5 | (c) | share of low-pLDDT contact pairs, as in (b), `<` 0.5; and (a) does not apply |
 | `SCORE_PATCH_TOLERANCE` | 0.05 | residue level | residues whose per-residue value is within 0.05 of the top residue's, in the same direction |
+| `FLAT_PROFILE_MIN_FRACTION` | 0.8 | residue level | when that patch is more than 80% of the chain, the profile is called flat: no patch size is reported and no residue is said to stand out |
 
-**(d) No known pattern** prints when the five independent scores (`AGREEMENT_SCORES`) are not all
-in one colour band and **no explanation applies**. "Explanation" means (a), (b), (c), the LIS
+**(d) No known pattern** prints when the five independent scores (`AGREEMENT_SCORES`) include
+**at least one green and at least one red** and **no explanation applies**. An amber and green mix
+is not a disagreement worth explaining (set by the cohort rerun; the first version fired on any
+mix of bands). "Explanation" means (a), (b), (c), the LIS
 support sentence (§10), or one of the pDockQ2 localisation readings that names a cause
 (`one_segment`, `low_plddt_contacts_spread`, `no_confident_core`). The instruction that
 introduced (d) said "no reading applies" without listing them; counting the earlier readings is
