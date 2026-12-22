@@ -497,6 +497,12 @@ def show_mol_view(state, label, width=950, height=600):
 - Resolve `label_asym_id` from the verified chain identities. Never hard-code `'A'` / `'B'`.
 - Decide URL and format together (`resolve_structure_source`): an empty `bcifUrl` labelled
   `bcif` is a silent blank viewer.
+- **Local-file mode embeds the structure instead of downloading it** (`local_structure_source`).
+  molviewspec's `molstar_html(data={"model.cif": bytes})` packs the view state and the uploaded
+  mmCIF into an MVSX archive inside the viewer, and the state's `download` names `model.cif`. Those
+  viewers go in the iframe's `srcdoc`, not a `data:` URL, because an embedded structure can pass
+  the 2 MB browsers allow in a URL (a 2,950-residue dimer is about 0.6 MB per viewer). Online views
+  are unchanged.
 - **Each view is a live Mol\* instance holding a WebGL context.** Browsers cap concurrent
   contexts at 16 and silently blank the oldest past the cap. The notebook sits at six; adding
   a seventh is a real cost, not a free addition.
@@ -522,6 +528,7 @@ def show_mol_view(state, label, width=950, height=600):
 | Malformed / absent accession | `AccessionLookupError`, distinguishing malformed (HTTP 400, quoting the service's own message) from absent (404) |
 | Chain ids disagree across structure / PAE / pLDDT | `verify_chain_identity` **raises**. Never map positionally |
 | Prediction entries disagree on a shared field | `shared_field()` raises rather than trusting entry 0 |
+| Local-file `ACCESSION_ID` differs from the mmCIF's own entry ID (`_entry.id` / `data_` name) | **warning, not a refusal** (`accession_mismatch_message`), naming both IDs and saying the scores belong to the uploaded file. AFDB's `-model_vN` suffix is ignored |
 | Local-file mode without PAE/pLDDT | fails **at upload**, naming every missing file. Six of seven values need the PAE matrix and the seventh needs pLDDT, so a "skip" would be a different notebook with a banner on it |
 | Highly asymmetric chains (up to 8.16:1 measured) | supported; use `aspect='equal'` on every PAE panel — `aspect='auto'` rendered an 8.16:1 block and a 1:7.11 block as the same near-square |
 | Short chain first | ~41% of AFDB heterodimers; FX-010 covers it |

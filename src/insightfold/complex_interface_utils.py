@@ -156,6 +156,8 @@ __all__ = [
     "REQUIRED_LOCAL_DOCUMENTS",
     "MissingLocalDocumentError",
     "require_local_documents",
+    "mmcif_entry_id",
+    "accession_mismatch_message",
     # assembly detection (R023)
     "SUPPORTED_N_CHAINS",
     "SUPPORTED_OLIGOMERIC_STATE",
@@ -370,6 +372,8 @@ __all__ = [
     # MolViewSpec: display and builders
     "mol_view_html",
     "show_mol_view",
+    "LOCAL_STRUCTURE_FILENAME",
+    "local_structure_source",
     "build_chain_overview_view",
     "build_plddt_view",
     "build_interface_value_view",
@@ -11514,12 +11518,40 @@ class StructureSource:
     says `bcif`. `resolve_structure_source` makes one decision instead of two.
 
     Attributes:
-        url:    Absolute URL Mol* downloads.
+        url:    Absolute URL Mol* downloads; or, when `data` is set, the file name
+                inside the MVSX archive the viewer is handed instead.
         format: `'bcif'` or `'mmcif'`, matching `url`.
+        data:   The structure's bytes, in local-file mode. The viewer then gets an
+                MVSX archive (the view state plus this file) and downloads nothing.
     """
 
     url: str
     format: str
+    data: Optional[bytes] = field(default=None, repr=False)
+
+    @property
+    def archive(self) -> Optional[Dict[str, bytes]]:
+        """`{url: data}` for `molstar_html(data=...)`, or `None` online."""
+        return None if self.data is None else {self.url: self.data}
+
+
+LOCAL_STRUCTURE_FILENAME: str = "model.cif"
+"""Name of the uploaded mmCIF inside each local-file viewer's MVSX archive."""
+
+
+def local_structure_source(cif: "str | bytes") -> StructureSource:
+    """
+    A `StructureSource` for local-file mode: the uploaded mmCIF travels inside the
+    viewer (molviewspec's `molstar_html(data=...)` packs the state and this file
+    into an MVSX archive), and the state's `download` names the file in the
+    archive rather than a URL. Nothing is fetched.
+
+    >>> src = local_structure_source('data_AF-1')
+    >>> src.url, src.format, src.archive
+    ('model.cif', 'mmcif', {'model.cif': b'data_AF-1'})
+    """
+    data = cif.encode("utf-8") if isinstance(cif, str) else bytes(cif)
+    return StructureSource(url=LOCAL_STRUCTURE_FILENAME, format="mmcif", data=data)
 
 
 def resolve_structure_source(
@@ -11542,11 +11574,9 @@ def resolve_structure_source(
         A `StructureSource` whose `url` is non-empty and whose `format` matches it.
 
     Raises:
-        ValueError: If neither field carries a usable URL, which is the offline
-            `USE_LOCAL_FILE` case. Mol* downloads the structure itself and cannot
-            be handed the already-parsed text, so the 3D section genuinely cannot
-            run and says so rather than emitting a viewer that silently shows
-            nothing.
+        ValueError: If neither field carries a usable URL. Local-file mode does
+            not come here: it uses `local_structure_source`, which embeds the
+            uploaded mmCIF in the viewer instead of naming a URL.
 
     Example
     -------
@@ -11816,6 +11846,7 @@ def mol_view_html(
     label: str,
     width: "str | int" = MVS_VIEW_WIDTH,
     height: "str | int" = MVS_VIEW_HEIGHT,
+    data: Optional[Dict[str, bytes]] = None,
 ) -> str:
     """
     The label-plus-iframe HTML `show_mol_view` displays. Returned, not shown.
@@ -11852,7 +11883,25 @@ def mol_view_html(
     True
     >>> 'width:950px' in mol_view_html(_S(), 'View 1', width=950)
     True
+
+    With `data` (local-file mode) the files go into the viewer's MVSX archive, and
+    the HTML is placed in `srcdoc` rather than a `data:` URL, because an embedded
+    structure can exceed the 2 MB browsers allow in a URL:
+
+    >>> class _L:
+    ...     def molstar_html(self, data=None): return f'<i>{sorted(data)}</i>'
+    >>> local = mol_view_html(_L(), 'View 1', data={'model.cif': b'x'})
+    >>> 'srcdoc="&lt;i&gt;' in local, 'model.cif' in local, 'data:text/html' in local
+    (True, True, False)
     """
+    if data:
+        content = _html.escape(state.molstar_html(data=data), quote=True)
+        return (
+            f'<div style="margin:10px 0 4px; font-weight:bold;">{label}</div>'
+            f'<iframe srcdoc="{content}" '
+            f'style="width:{_css_length(width)}; height:{_css_length(height)}; '
+            f'border:0; display:block;" allowfullscreen></iframe>'
+        )
     encoded = base64.b64encode(state.molstar_html().encode()).decode()
     return (
         f'<div style="margin:10px 0 4px; font-weight:bold;">{label}</div>'
@@ -11867,6 +11916,7 @@ def show_mol_view(
     label: str,
     width: "str | int" = MVS_VIEW_WIDTH,
     height: "str | int" = MVS_VIEW_HEIGHT,
+    data: Optional[Dict[str, bytes]] = None,
 ) -> None:
     """
     Render a MolViewSpec `State` inline, above a bold label.
@@ -11890,13 +11940,15 @@ def show_mol_view(
         label:  Caption drawn above the viewer.
         width:  CSS length, or an `int` read as pixels; `'100%'` by default.
         height: CSS length, or an `int` read as pixels.
+        data:   Files to embed in the viewer (`StructureSource.archive`), for
+                local-file mode; `None` online.
 
     Returns:
         `None`. Displays as a side effect; this is the one function here that does.
     """
     from IPython.display import HTML, display
 
-    display(HTML(mol_view_html(state, label, width=width, height=height)))
+    display(HTML(mol_view_html(state, label, width=width, height=height, data=data)))
 
 
 # -- View 1: chain overview -------------------------------------------------
@@ -12803,6 +12855,72 @@ class SourceDocuments(NamedTuple):
     plddt: Any
 
 
+def mmcif_entry_id(cif_text: str) -> Optional[str]:
+    r"""
+    The entry ID an mmCIF names for itself: `_entry.id` (as a key-value line or a
+    one-row loop, which is how AFDB writes it), or failing that the `data_` block
+    name. `None` when the file names neither.
+
+    Example
+    -------
+    >>> mmcif_entry_id('data_AF-0000000203670580-model_v1\nloop_\n_entry.id\nAF-0000000203670580\n')
+    'AF-0000000203670580'
+    >>> mmcif_entry_id('data_myfold\n_entry.id  myfold_rank1\n')
+    'myfold_rank1'
+    >>> mmcif_entry_id('data_onlyblock\n'), mmcif_entry_id('loop_\n')
+    ('onlyblock', None)
+    """
+    block = None
+    lines = cif_text.splitlines()
+    for k, raw in enumerate(lines):
+        line = raw.strip()
+        if block is None and line.startswith("data_"):
+            block = line[5:].strip() or None
+        if line.lower().startswith("_entry.id"):
+            rest = line[len("_entry.id"):].strip()
+            if rest:
+                return rest.strip("'\"")
+            for nxt in lines[k + 1:]:          # one-row loop: the value follows the tags
+                value = nxt.strip()
+                if value and not value.startswith("_"):
+                    return value.split()[0].strip("'\"")
+                if value.startswith("_") and not value.lower().startswith("_entry."):
+                    break
+    return block
+
+
+def _entry_key(identifier: str) -> str:
+    """Comparable form of an entry ID: upper case, without AFDB's `-model_vN` suffix."""
+    return re.sub(r"-MODEL_V\d+$", "", identifier.strip().upper())
+
+
+def accession_mismatch_message(entry_id: Optional[str], accession: str) -> Optional[str]:
+    """
+    A warning when an uploaded mmCIF's own entry ID is not `ACCESSION_ID`, else
+    `None`. AFDB's `-model_vN` suffix and letter case are ignored. A file that
+    names no entry cannot be checked, so it gets no warning. Never a refusal: a
+    user's own mmCIF may carry any ID, and the scores are still those of the file.
+
+    Example
+    -------
+    >>> print(accession_mismatch_message('AF-0000000080306449', 'AF-0000000203670580'))
+    WARNING: ACCESSION_ID is AF-0000000203670580, but the uploaded mmCIF names itself
+    AF-0000000080306449. Every score below is computed from the uploaded files, so it
+    belongs to AF-0000000080306449; AF-0000000203670580 is only the label it is shown
+    under. Check that you uploaded the files you meant to, or set ACCESSION_ID to match.
+    >>> accession_mismatch_message('AF-0000000203670580-model_v1', 'af-0000000203670580') is None
+    True
+    >>> accession_mismatch_message(None, 'AF-0000000203670580') is None
+    True
+    """
+    if not entry_id or not accession or _entry_key(entry_id) == _entry_key(accession):
+        return None
+    return (f"WARNING: ACCESSION_ID is {accession}, but the uploaded mmCIF names itself\n"
+            f"{entry_id}. Every score below is computed from the uploaded files, so it\n"
+            f"belongs to {entry_id}; {accession} is only the label it is shown\n"
+            f"under. Check that you uploaded the files you meant to, or set ACCESSION_ID to match.")
+
+
 def load_documents(
     prediction: Optional[AFDBPrediction],
     uploads: Optional[UploadPanel] = None,
@@ -13426,12 +13544,11 @@ def format_plddt_stats(stats: InterfacePLDDT) -> str:
 # -- Sections 2 and 6: drawing the 3D views ----------------------------------
 
 MOLVIEWSPEC_NO_URL_MESSAGE: str = (
-    'Skipping the 3D views: Mol* downloads the structure itself, so local file '
-    'mode has no URL to hand it.\nThe contact map above, and every score in '
-    'this notebook, are unaffected.'
+    'Skipping the 3D views: there is neither a structure URL nor an uploaded mmCIF '
+    'to show.\nThe contact map above, and every score in this notebook, are unaffected.'
 )
-"""Why local-file mode draws no 3D views. Not a failure: Mol* fetches the
-structure from a URL and an already-parsed mmCIF string cannot be handed to it."""
+"""Why no 3D views are drawn when there is no metadata and no uploaded structure.
+Local-file mode normally has the upload, and embeds it (`local_structure_source`)."""
 
 
 @dataclass(frozen=True)
@@ -13480,7 +13597,7 @@ class ViewRenderer:
             print(f'{label}\n  skipped: no structure source resolved above.')
             return
         try:
-            show_mol_view(build(self.source), label)
+            show_mol_view(build(self.source), label, data=self.source.archive)
             if legend is not None:
                 display(HTML(legend_html(legend())))
         except Exception as exc:  # noqa: BLE001  (one bad view must not stop the rest)
@@ -13491,6 +13608,7 @@ def view_renderer(
     prediction: "Optional[AFDBPrediction | Mapping[str, Any]]",
     label_x: str = "",
     label_y: str = "",
+    local_structure: "Optional[str | bytes]" = None,
 ) -> ViewRenderer:
     """
     Resolve the structure Mol* will download, once, and say so if it cannot.
@@ -13503,6 +13621,8 @@ def view_renderer(
         prediction: Fetched metadata, or `None` in local-file mode.
         label_x:    Compact display name for the first chain.
         label_y:    Compact display name for the second chain.
+        local_structure: The uploaded mmCIF, in local-file mode. The views then
+                    embed it (`local_structure_source`) instead of downloading.
 
     Returns:
         A `ViewRenderer`, whose `.source` is `None` if any of the three applies.
@@ -13520,6 +13640,9 @@ def view_renderer(
         print(MOLVIEWSPEC_MISSING_MESSAGE)
         return ViewRenderer(None, label_x, label_y)
     if prediction is None:
+        if local_structure:
+            print('3D views: the uploaded mmCIF is embedded in each viewer; nothing is downloaded.')
+            return ViewRenderer(local_structure_source(local_structure), label_x, label_y)
         print(MOLVIEWSPEC_NO_URL_MESSAGE)
         return ViewRenderer(None, label_x, label_y)
     try:
@@ -13762,6 +13885,14 @@ def load_dimer(accession: str, uploads=None, online: bool = True) -> DimerSessio
 
     cif_text, pae_raw, plddt_raw = load_documents(session.prediction, uploads,
                                                  accession=accession)
+    local = uploads is not None and uploads.enabled
+    if local:
+        # Local-file mode trusts the user's ACCESSION_ID for the label; the file
+        # names its own entry, so a mismatch (the wrong files uploaded) is said out
+        # loud rather than scored silently under the wrong name.
+        warning = accession_mismatch_message(mmcif_entry_id(cif_text), accession)
+        if warning:
+            print(warning)
     # One tokenisation, two readings: the CB/CA residues every score uses, and every
     # heavy atom for the clash count. The second reading cannot change the first.
     records, col_idx = parse_mmcif_atoms(cif_text)
@@ -13808,7 +13939,8 @@ def load_dimer(accession: str, uploads=None, online: bool = True) -> DimerSessio
                                  labels=session.identity.labels))
 
     session.views = view_renderer(session.prediction,
-                                  label_x=session.short_x, label_y=session.short_y)
+                                  label_x=session.short_x, label_y=session.short_y,
+                                  local_structure=cif_text if local else None)
     return session
 
 
