@@ -8038,9 +8038,9 @@ def contacts_inflated_by_overlap(
 #
 #   (a) overlapping chains        between-chain backbone clashes >= OVERLAP_MIN_CLASHES
 #   (b) low-confidence interface  >= 90% of contacts touch a residue below pLDDT 70
-#   (c) uncertain placement       ipSAE < 0.60, interface pLDDT >= 70, < 50% low-pLDDT
-#                                 contacts, not (a), and either median contact PAE
-#                                 5-10 Å (rule E2) or >= 10 Å with pDockQ not red (rule E)
+#   (c) uncertain placement       ipSAE < 0.60, interface pLDDT >= 70, not (a), and either
+#                                 median contact PAE 5-10 Å with < 50% low-pLDDT contacts
+#                                 (rule E2) or >= 10 Å with pDockQ not red (rule E)
 #   (d) no known pattern          at least one score green and one red, and nothing
 #                                 explains it: not (a), (b), (c), sparse LIS support,
 #                                 or a pDockQ2 localisation reading that names a cause
@@ -8065,7 +8065,8 @@ UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE: float = 5.0
 this, in Angstrom. HEURISTIC, DERIVED (§11)."""
 
 UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION: float = 0.5
-"""Reading (c): share of low-pLDDT contact pairs below this. HEURISTIC, DERIVED (§11)."""
+"""Reading (c), rule E2 (median contact PAE 5-10 Å) only: share of low-pLDDT contact
+pairs below this. Rule E has no such condition. HEURISTIC, DERIVED (§11)."""
 
 UNCERTAIN_PLACEMENT_HIGH_CONTACT_PAE: float = 10.0
 """Reading (c) is the cohort's two rules: with a median contact PAE from 5 up to this
@@ -8261,6 +8262,15 @@ def score_readings(
     ...                                            'contact_pae_median': 6.7}).uncertain_placement
     True
 
+    The low-pLDDT contact condition (< 0.5) belongs to rule E2 only: at 60% low-pLDDT
+    contacts, rule E (28 Å) still fires and rule E2 (6.7 Å) does not:
+
+    >>> mixed = {**base, 'fraction_low_contacts': 0.6}
+    >>> score_readings(n_backbone_interchain=0, **mixed).uncertain_placement
+    True
+    >>> score_readings(n_backbone_interchain=0, **{**mixed, 'contact_pae_median': 6.7}).uncertain_placement
+    False
+
     (b) fires at 90% low-pLDDT contacts and not at 50%:
 
     >>> low = dict(ipsae=0.3, n_backbone_interchain=0, n_contact_pairs=40,
@@ -8292,11 +8302,11 @@ def score_readings(
     if contact_pae_median >= UNCERTAIN_PLACEMENT_HIGH_CONTACT_PAE:      # rule E
         placement = pdockq is not None and traffic_light(pdockq, 'pdockq')[0] != 'red'
     else:                                                               # rule E2
-        placement = contact_pae_median >= UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE
+        placement = (contact_pae_median >= UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE
+                     and fraction_low_contacts < UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION)
     uncertain = (n_contact_pairs > 0 and not overlap and placement
                  and ipsae < UNCERTAIN_PLACEMENT_MAX_IPSAE
-                 and interface_plddt_mean >= UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT
-                 and fraction_low_contacts < UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION)
+                 and interface_plddt_mean >= UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT)
     explained = overlap or low_confidence or uncertain or lis_sparse or pdockq2_explained
     return ScoreReadings(
         overlap=bool(overlap), low_confidence_interface=bool(low_confidence),
