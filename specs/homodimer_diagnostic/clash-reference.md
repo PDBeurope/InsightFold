@@ -86,32 +86,61 @@ they must match what AFDB published. The fix in the toolkit is tracked separatel
 | Within-chain pairs? | counted; both counts are whole-model | `clashes.py:589-594` |
 | Between-chain pairs near the junction? | excluded when fewer than 3 positions apart on the running index | `clashes.py:589-591` |
 
-### 2.2 Not transcribed: the 128-neighbour cap
+### 2.2 Not transcribed: the 128-neighbour cap (AFPDBE-1730)
 
 The kernel finds candidate pairs with `radius_graph(coords, r=7.2, max_num_neighbors=128)`
 (`clashes.py:555-563`; `r = 2 * 1.80 * 2`). Where an atom has more than 128 other atoms within
 7.2 Å, some of its edges are not returned, and because each pair survives through only one of
-its two directions, a lost direction can mean a lost clash. **AFDB's published counts can
-therefore undercount densely packed models, chains passing through each other above all.** The
-module counts every pair and does not emulate the cap.
+its two directions, a lost direction can mean a lost clash. **AFDB's published counts undercount
+densely packed models, chains collapsed onto each other above all, and on such models they are
+lower bounds, not counts.** The module counts every pair and does not emulate the cap. The
+toolkit side is tracked as **AFPDBE-1730**.
 
-**Observed (2026-12-21).** The cohort rerun found 7 heavily overlapping homodimers whose backbone
-count under this module far exceeds AFDB's published value, for example **1.5 million against
-63,122**. AFDB's published counts on heavily overlapping models are therefore **lower bounds, not
-counts**. The 7 model IDs are to follow; `tools/clash_cap_check.py` (below) is ready to test them.
+**Observed and reproduced (2026-12-21/22).** The cohort rerun found 7 heavily overlapping
+homodimers whose backbone count under this module exceeds AFDB's published value. Applying the
+CUDA rule below to this module's uncapped pairs, with a cap of 128, **reproduces every published
+count exactly: all 7 backbone values and all 7 heavy-atom values (14 of 14).** A cap of 129 (the
+1.6.3 release's effective cap, below) misses 6 of the 7 backbone values.
 
-**Likely cause: `torch_cluster` keeps the first neighbours it finds, not the nearest.** Read from
-`rusty1s/pytorch_cluster` at commit `e9a855c` (the current HEAD; the kit pins no version, its
-`pyproject.toml` says only that torch_cluster "must be installed separately"):
+| Model | Residues | Backbone, ours (whole model) | Backbone, AFDB | Cap 128 | Cap 129 | Between-chain backbone (ours) | Heavy, ours | Heavy, AFDB | Heavy, cap 128 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AF-0000000067294173 | 2,950 | 1,503,351 | 63,122 | **63,122** | 63,604 | 726,089 | 3,373,533 | 85,840 | **85,840** |
+| AF-0000000066684819 | 2,300 | 808,406 | 39,175 | **39,175** | 39,567 | 394,629 | 1,968,947 | 68,789 | **68,789** |
+| AF-0000000082837467 | 2,372 | 226,316 | 27,032 | **27,032** | 27,262 | 99,583 | 594,787 | 48,932 | **48,932** |
+| AF-0000000086089928 | 2,220 | 5,297 | 5,114 | **5,114** | 5,123 | 480 | 19,664 | 16,347 | **16,347** |
+| AF-0000000071178536 | 2,990 | 4,903 | 4,894 | **4,894** | 4,895 | 1,072 | 18,708 | 17,615 | **17,615** |
+| AF-0000000077913196 | 2,246 | 2,763 | 2,373 | **2,373** | 2,384 | 432 | 8,783 | 6,219 | **6,219** |
+| AF-0000000069151816 | 2,232 | 2,562 | 2,556 | **2,556** | **2,556** | 2,001 | 9,888 | 9,745 | **9,745** |
 
-| Path | Code | Which 128 neighbours it keeps |
+"Ours" values are `count_clashes()`; "Cap" columns are `tools/clash_cap_check.py`; AFDB values are
+read from each model's mmCIF. Files: `local-data/notebook_bundle/homodimers/<model>/` (local only,
+never committed).
+
+**Cause: `torch_cluster` keeps the first neighbours it finds, not the nearest.** Read from the source
+of `rusty1s/pytorch_cluster` (checked, not inferred), at the current HEAD `e9a855c` and at the last
+release tag, **1.6.3 (2023-10-11)**:
+
+| Path | Code | Which neighbours it keeps |
 |---|---|---|
-| CUDA, the production device (`production_pipeline.py`, `clash_device = "cuda"`) | `csrc/cuda/radius_cuda.cu`, `radius_kernel` | for each query atom, scans candidates **in atom-index order** and stops at the first `max_num_neighbors` with `dist² < r²` (strict) |
-| torch_cluster CPU | `csrc/cpu/radius_cpu.cpp` | nanoflann `radiusSearch` with `params.sorted = false`: the first 128 in **KD-tree traversal order**, also not the nearest |
+| CUDA, the production device (`production_pipeline.py`, `clash_device = "cuda"`) | `csrc/cuda/radius_cuda.cu`, `radius_kernel` | for each query atom, scans candidates **in atom-index order** and stops at `if (count >= max_num_neighbors) break;`, keeping those with `dist² < r²` (strict). Same loop in 1.6.3 and HEAD |
+| torch_cluster CPU | `csrc/cpu/radius_cpu.cpp` | nanoflann `radiusSearch` with `params.sorted = false`: the first in **KD-tree traversal order**, so **not nearest-first either**. Same in 1.6.3 and HEAD |
 | the kit's own fallback, used only when torch_cluster cannot load | `clashes.py:46-90`, `_radius_graph_pytorch` | sorts by distance and keeps the **nearest** 128 |
 
-The Python wrapper's docstring says only that surplus neighbours are "picked randomly"; the
-kernels above are what actually happens.
+The Python wrapper's docstring says only that surplus neighbours are "picked randomly"; the kernels
+above are what actually happens.
+
+**Version detail.**
+
+- Commit **`d16c692`** (2024-09-09, "Fix the number of neighbors bug in `radius_graph`") moved the
+  self-exclusion into the kernel (`ignore_same_index`), so a query keeps 128 real neighbours.
+  **No release tag contains it**: the newest tag, 1.6.3, predates it.
+- In **1.6.3**, `radius_graph` asks the kernel for `max_num_neighbors + 1` = **129 including the
+  atom itself** and removes the self edge afterwards. For a counted pair `(a, b)`, `b` itself is
+  scanned after `a`, so all 129 slots are open to earlier atoms: the effective cap is 129.
+- **Which build production ran is not recorded.** The kit pins no version; its README installs
+  prebuilt wheels from `data.pyg.org`. The data decide it: **128 reproduces all 14 published values
+  and 129 does not**, so production ran a kernel with the `d16c692` behaviour, whatever its version
+  string said.
 
 **Which clashes the CUDA path loses.** Both kernels return `[query, neighbour]`;
 `radius_graph(..., flow="source_to_target")` turns that into `[neighbour, query]`
@@ -119,28 +148,26 @@ kernels above are what actually happens.
 and an edge is kept only when `res(src) < res(dst)` (`clashes.py:590`). For a clash pair `(a, b)`
 with `res(a) < res(b)` the only edge that can count is "a as a neighbour of query b", so on the CUDA
 path the pair is counted **if and only if fewer than 128 atoms with a lower index than `a` lie
-within 7.2 Å of `b`**. Atoms are indexed residue by residue through both chains, so the lost pairs
-are those whose query sits in a dense region with many earlier atoms around it.
+within 7.2 Å of `b`**. Atoms are indexed residue by residue through both chains (then by slot), so
+the lost pairs are those whose query sits in a dense region with many earlier atoms around it.
 
-**Why the 23 validation models lost nothing.** `tools/clash_cap_check.py` applies exactly that rule
-(the kit's atom order and edge orientation, strict 7.2 Å) and predicts **0 lost pairs on all 23
-models, backbone and heavy**, including `AF-0000000065809625` with 3,190 heavy atoms over the cap:
-an atom there has at most 195 neighbours in all, and far fewer of them come before its clash
-partner. That matches the 46 of 46 exact values. The earlier version of this section credited a
-nearest-first search for the absence of losses; that was not the reason, and on the CUDA path the
-search is not nearest-first at all.
+**Why the 23 validation models lost nothing.** The same rule predicts **0 lost pairs on all 23,
+backbone and heavy**, including `AF-0000000065809625` with 3,190 heavy atoms over the cap: an atom
+there has at most 195 neighbours in all, and far fewer of them come before its clash partner. That
+matches the 46 of 46 exact values. An earlier version of this section credited a nearest-first
+search for the absence of losses; that was not the reason.
 
-**What a count like 1.5 million means.** No search keeping 128 neighbours, nearest-first or not,
-can count more than 128 clashes per query atom. A backbone count of 1.5 million needs, for a dimer of 1,000
-residues a chain (8,000 backbone atoms), about 375 clash partners per backbone atom (each pair
-has two), and still about 150 at 2,500 residues a chain; a real structure, or two merely interpenetrating chains, gives
-a handful. Such a model has chains collapsed onto each other. In that regime every
-search loses pairs, which order it uses decides how many, and the published value is a lower bound
-whose size depends on which path ran (CUDA in production).
+**What a count like 1.5 million means.** No search keeping 128 neighbours, nearest-first or not, can
+count more than 128 clashes per query atom. `AF-0000000067294173` has 2,950 residues, 11,800
+backbone atoms and 1,503,351 backbone clash pairs: about **255 clash partners per backbone atom**
+(each pair has two). A real structure, or two merely interpenetrating chains, gives a handful; these
+chains are collapsed onto each other. In that regime any capped search loses pairs, and on the CUDA
+path the published value keeps about 4% of them (63,122 of 1,503,351).
 
-**`tools/clash_cap_check.py`** (`specs/homodimer_diagnostic/tools/`) predicts, per model, how many
-AFDB clash pairs the CUDA path would drop. It is validation code, not part of the module, which
-still counts every pair.
+**`tools/clash_cap_check.py`** (`specs/homodimer_diagnostic/tools/`) applies the CUDA rule to this
+module's uncapped pairs and prints the count each cap leaves (`--cap`, default 128 and 129;
+`--heavy` adds the heavy-atom count). It is validation code, not part of the module, which still
+counts every pair.
 
 ## 3. This project's between-chain count (ours, not AFDB's)
 
@@ -215,9 +242,10 @@ fitting, so every row is a test of it.)
 - **The neighbour cap removed nothing on these 23 models.** 11 of 23 have heavy atoms over the
   cap at 7.2 Å, the most overlapping (`AF-0000000065809625`) 3,190 of them with 2,840 clash pairs
   touching them, and every published heavy-atom count still equals the uncapped count. The CUDA
-  rule in §2.2 predicts exactly this: 0 lost pairs on every model. The undercount is **observed**
-  elsewhere, on 7 heavily overlapping homodimers from the cohort rerun (§2.2); published counts on
-  heavily overlapping models are lower bounds.
+  rule in §2.2 predicts exactly this: 0 lost pairs on every model. The undercount is **observed and
+  reproduced** elsewhere: on 7 heavily overlapping homodimers from the cohort rerun the same rule
+  gives all 14 published values exactly (§2.2, AFPDBE-1730); published counts on heavily
+  overlapping models are lower bounds.
 - **The narrower between-chain sulfur rule (§3)** changes no count in this table: none of the 23
   models has a between-chain sulfur pair inside the clash threshold (0 SG–SG disulfides set
   aside, 0 sulfur overlaps), so the "Between" columns are identical under either rule.
