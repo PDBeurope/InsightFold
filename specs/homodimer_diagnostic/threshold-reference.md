@@ -717,9 +717,16 @@ the other values stand as tested.
 | `UNCERTAIN_PLACEMENT_MAX_IPSAE` | 0.60 | (c) uncertain placement | ipSAE_d0res `<` 0.60 |
 | `UNCERTAIN_PLACEMENT_MIN_INTERFACE_PLDDT` | 70 | (c) | mean interface pLDDT (`InterfacePLDDT.mean_interface`, pDockQ's own) `>=` 70 |
 | `UNCERTAIN_PLACEMENT_MIN_CONTACT_PAE` | 5.0 Å | (c) | median PAE over the contact pairs, both directions pooled, `>=` 5 |
+| `UNCERTAIN_PLACEMENT_HIGH_CONTACT_PAE` | 10.0 Å | (c) | splits (c) into the cohort's two rules: **5 <= PAE < 10 Å is rule E2**, with no pDockQ condition; **PAE >= 10 Å is rule E**, which also requires pDockQ not red (`>=` 0.12, the pDockQ amber edge in `THRESHOLDS`) |
 | `UNCERTAIN_PLACEMENT_MAX_LOW_FRACTION` | 0.5 | (c) | share of low-pLDDT contact pairs, as in (b), `<` 0.5; and (a) does not apply |
 | `SCORE_PATCH_TOLERANCE` | 0.05 | residue level | residues whose per-residue value is within 0.05 of the top residue's, in the same direction |
 | `FLAT_PROFILE_MIN_FRACTION` | 0.8 | residue level | when that patch is more than 80% of the chain, the profile is called flat: no patch size is reported and no residue is said to stand out |
+| `IPSAE_FEW_PAIRS` | 27 | residue level | when the residue that sets ipSAE_d0res has fewer than 27 partner pairs below 10 Å, its value rests on very few pairs: the report says so and drops "a high ipSAE says the chains are confidently placed". **Not a heuristic:** below 27 valid pairs `d0_array` returns its floor of 1.0 (`formula-reference.md` line 56; `ipsae_v4.py:126-136`, used for d0res at `:787`), so the score no longer scales with how many pairs support it |
+
+**Reading (c) as two rules (2026-12-22).** The first version of (c) had no pDockQ condition. The
+cohort's rule E requires pDockQ not red when the median contact PAE is 10 Å or more; rule E2
+(5 to 10 Å) has no pDockQ condition. (c) now transcribes both: `AF-0000000209058139` (contact PAE
+27 Å, pDockQ 0.06) no longer gets (c), as the cohort intended.
 
 **(d) No known pattern** prints when the five independent scores (`AGREEMENT_SCORES`) include
 **at least one green and at least one red** and **no explanation applies**. An amber and green mix
@@ -732,7 +739,9 @@ this project's interpretation, chosen because the cohort analysis treated them a
 accounted for.
 
 **Residue level (ipSAE_d0res and ipTM_d0chn).** No cutoff decides anything here except
-`SCORE_PATCH_TOLERANCE`: the top residue is the argmax of the winning direction's per-residue
+`SCORE_PATCH_TOLERANCE`, `FLAT_PROFILE_MIN_FRACTION` and `IPSAE_FEW_PAIRS`. The pair count printed
+for each score is the top residue's partner pairs with PAE below 10 Å (`PAE_CUTOFF`); for ipSAE it
+equals that row's `n0res`. Otherwise: the top residue is the argmax of the winning direction's per-residue
 profile (the residue whose value *is* the score), "at the interface" uses the contact definition
 (CB-CB within 8 Å, CA for glycine), and the ipTM row fraction uses ipSAE's own PAE cutoff
 (10 Å, `PAE_CUTOFF`) to say how much of the top residue's partner row ipTM averages over and ipSAE
