@@ -8608,6 +8608,17 @@ def format_localisation_report(
     >>> text = ' '.join(format_localisation_report(loc, 'A', 'B', lis_result=compute_lis(pae)).split())
     >>> 'LIS is 0 because not one of the 49 inter-chain pairs has PAE below 12' in text
     True
+
+    The "high ipSAE" clause needs ipSAE of at least 0.60 from a top residue with 27 or
+    more partner pairs below 10 Å; a low ipSAE, or one from few pairs, does not get it:
+
+    >>> def closing(value, n_pairs):
+    ...     top = TopResidue('ipsae_d0res', value, 'xy', 'A', 'B', 0, 1, 'ALA', True, 4.0, 3, 1.0,
+    ...                      0.0, value > 0, 7, n_pairs, 7)
+    ...     out = format_localisation_report(loc, 'A', 'B', top_residues=[top])
+    ...     return 'A high ipSAE says the chains are confidently placed' in out
+    >>> closing(0.85, 40), closing(0.85, 3), closing(0.40, 40), closing(0.0, 0)
+    (True, False, False, False)
     """
     labels = {loc.chain_x: label_x, loc.chain_y: label_y}
     lines = ["INTERFACE LOCALISATION: which residues drive the scores", "─" * 65]
@@ -8783,14 +8794,19 @@ def format_localisation_report(
     if readings is not None and readings.no_pattern:
         lines.append("  The scores disagree, and no known pattern explains this combination: none of the "
                      "readings above applies.")
-    ipsae_few = any(t.few_pairs for t in (top_residues or ()))
+    # "A high ipSAE says the chains are confidently placed" is only true of a high ipSAE
+    # that rests on enough pairs: at least the AFDB cutoff, and a top row of at least
+    # IPSAE_FEW_PAIRS partner pairs. Without the residue-level reading, it is not said.
+    ipsae_top = next((t for t in (top_residues or ()) if t.score_name == "ipsae_d0res"), None)
+    ipsae_high = (ipsae_top is not None and ipsae_top.defined and not ipsae_top.few_pairs
+                  and ipsae_top.value >= AFDB_IPSAE_D0RES_MIN)
     lines.append(
         "  ipSAE and LIS read confident relative placement across the whole chain pair, and only a "
         "small share of what they read is the interface itself. "
-        + ("None of these scores can say whether the interface is correct."
-           if ipsae_few else
-           "A high ipSAE says the chains are confidently placed, not that the contacts are well "
-           "resolved, and none of these scores can say whether the interface is correct."))
+        + ("A high ipSAE says the chains are confidently placed, not that the contacts are well "
+           "resolved, and none of these scores can say whether the interface is correct."
+           if ipsae_high else
+           "None of these scores can say whether the interface is correct."))
     lines.append("─" * 65)
     return "\n".join(lines)
 
