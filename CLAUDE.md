@@ -184,7 +184,11 @@ This existed as three divergent copies before 2026-10-02, at 120, 61 and 27 line
 already drifted: one carried a placeholder `<org>` in its clone URL, so its Colab path could
 never have worked, and another still pinned a branch that had long since merged.
 
-**No `TODO(merge)` is outstanding.** Both notebooks that use this bootstrap pin `'main'`. The
+**One `TODO(merge)` is outstanding.** `homodimer_diagnostic.ipynb`'s Setup cell pins
+`REPO_BRANCH = "feature/score-readings"` so that Colab runs that branch's code while it is under
+review, marked `# TODO(merge): revert to "main" before merging` on the same line. It **must be set
+back to `'main'` before the merge**, or the merged notebook will clone a branch that is deleted
+after merging and its Colab path will fail. `cluster_quality_diagnostic.ipynb` pins `'main'`. The
 template that still pinned a long-merged branch was removed in the 2026-10-06 cleanup. Prefer a
 release tag over `'main'` when one is cut, so a Colab run a year later reproduces rather than
 picking up drift.
